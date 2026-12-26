@@ -6,8 +6,14 @@
 //   - automatic fallback to another free model with unsupported effort stripped
 //   - concurrency cap + request spacing without deadlocks
 // No network access is used by this test.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { startGateway } from "../gateway/app.ts";
 import { fallbackModelList, PREFERRED_MODEL_ID } from "../gateway/models.ts";
+
+const tmpBase = fs.existsSync("/tmp/opencode") ? "/tmp/opencode" : os.tmpdir();
+const usageTmpRoot = fs.mkdtempSync(path.join(tmpBase, "free-oc-selftest-"));
 
 const failures = [];
 const ok = (msg) => console.log(`  PASS  ${msg}`);
@@ -62,7 +68,13 @@ function sse(content, model = PREFERRED_MODEL_ID) {
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-    usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 },
+    usage: {
+      prompt_tokens: 10,
+      completion_tokens: 3,
+      total_tokens: 13,
+      prompt_tokens_details: { cached_tokens: 2 },
+      completion_tokens_details: { reasoning_tokens: 1 },
+    },
   };
   return new Response(
     `data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`,
@@ -74,17 +86,20 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const quiet = { info() {}, warn() {} };
 
 async function startTestGateway(opts = {}) {
+  const { usageStateDir = fs.mkdtempSync(path.join(usageTmpRoot, "gw-")), ...rest } = opts;
   return startGateway({
     host: "127.0.0.1",
     port: 0,
     upstreamBase: `http://127.0.0.1:${stub.port}`,
     catalogUrl: `http://127.0.0.1:${stub.port}/api.json`,
     discover: false,
+    autoSyncConfig: false,
     models: fallbackModelList(),
     minIntervalMs: 0,
     maxAttempts: 1,
     logger: quiet,
-    ...opts,
+    usageStateDir,
+    ...rest,
   });
 }
 
@@ -281,6 +296,18 @@ try {
   } else {
     fail(`fallback stats mismatch: ${JSON.stringify(gw.state.stats)}`);
   }
+  const usageRes = await fetch(`${gw.url}/usage`, { signal: AbortSignal.timeout(5000) });
+  const usageJson = await usageRes.json();
+  if (
+    usageRes.status === 200 &&
+    usageJson.models?.["big-pickle"]?.requests === 1 &&
+    usageJson.models?.["big-pickle"]?.totalTokens === 13 &&
+    usageJson.models?.[PREFERRED_MODEL_ID] === undefined
+  ) {
+    ok("fallback token usage attributed to big-pickle (not the throttled model)");
+  } else {
+    fail(`fallback usage attribution mismatch: ${JSON.stringify(usageJson.models || null)}`);
+  }
   await gw.close();
 } catch (err) {
   fail(`fallback test error: ${err?.message || err}`);
@@ -335,24 +362,290 @@ try {
   const gw = await startTestGateway({ maxAttempts: 1 });
   const res = await fetch(`${gw.url}/`, { signal: AbortSignal.timeout(5000) });
   const html = await res.text();
+  let scriptOk = false;
+  try {
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    if (match) {
+      new Function(match[1]);
+      scriptOk = true;
+    }
+  } catch {}
   if (
     res.status === 200 &&
     res.headers.get("content-type")?.includes("text/html") &&
     /<html[^>]*lang="en"/i.test(html) &&
     html.includes("Free OC Gateway") &&
     html.includes("DeepSeek V4.1 Flash 1214 Free") &&
-    html.includes("Model catalog")
+    html.includes("Model catalog") &&
+    html.includes("Token usage") &&
+    html.includes("Usage by model") &&
+    scriptOk
   ) {
-    ok("English status page renders at /");
+    ok("English status page renders at / with token-usage chart section and valid polling script");
   } else {
-    fail(`status page check failed: HTTP ${res.status}`);
+    fail(`status page check failed: HTTP ${res.status}, scriptOk=${scriptOk}`);
   }
   await gw.close();
 } catch (err) {
   fail(`status page test error: ${err?.message || err}`);
 }
 
+// 6. Persistent exact token usage accounting (non-stream + stream) and panel chart.
+try {
+  const usageDir = fs.mkdtempSync(path.join(usageTmpRoot, "persist-"));
+  handler = ({ body }) => sse("USAGE_OK", body?.model);
+  const gw = await startTestGateway({ maxAttempts: 1, usageStateDir: usageDir });
+
+  const r1 = await chat(gw);
+  const streamRes = await fetch(`${gw.url}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer public" },
+    body: JSON.stringify({
+      model: PREFERRED_MODEL_ID,
+      messages: [{ role: "user", content: "Reply with exactly: STREAM_USAGE" }],
+      stream: true,
+      max_tokens: 32,
+      reasoning_effort: "max",
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const streamText = await streamRes.text();
+  const usageRes = await fetch(`${gw.url}/usage`, { signal: AbortSignal.timeout(5000) });
+  const usageJson = await usageRes.json();
+  const t = usageJson.totals || {};
+  const m = usageJson.models?.[PREFERRED_MODEL_ID] || {};
+  const expectedTotals = {
+    requests: 2,
+    promptTokens: 20,
+    completionTokens: 6,
+    totalTokens: 26,
+    cachedTokens: 4,
+    reasoningTokens: 2,
+    missingUsage: 0,
+  };
+  const totalsOk = Object.entries(expectedTotals).every(([k, v]) => t[k] === v);
+  const modelOk = Object.entries(expectedTotals).every(([k, v]) => m[k] === v);
+  if (r1.res.status === 200 && streamRes.status === 200 && streamText.includes("data: [DONE]") && totalsOk && modelOk) {
+    ok("usage accounting captured exact prompt/completion/cached/reasoning/total for non-stream + stream");
+  } else {
+    fail(
+      `usage accounting mismatch: totals=${JSON.stringify(t)}, model=${JSON.stringify(m)}, status=${r1.res.status}/${streamRes.status}`
+    );
+  }
+
+  const savedFile = path.join(usageDir, "usage.json");
+  let savedOk = false;
+  try {
+    const saved = JSON.parse(fs.readFileSync(savedFile, "utf8"));
+    savedOk =
+      saved.totals?.totalTokens === 26 &&
+      saved.models?.[PREFERRED_MODEL_ID]?.totalTokens === 26 &&
+      typeof saved.updatedAt === "string";
+  } catch {}
+  if (savedOk) {
+    ok("usage totals persisted atomically to state directory usage.json");
+  } else {
+    fail("usage.json was not written or has wrong contents");
+  }
+
+  const panelHtml = await (await fetch(`${gw.url}/`, { signal: AbortSignal.timeout(5000) })).text();
+  if (
+    panelHtml.includes("Usage by model") &&
+    panelHtml.includes(PREFERRED_MODEL_ID) &&
+    panelHtml.includes("26") &&
+    panelHtml.includes("persistent exact accounting") &&
+    panelHtml.includes('class="bar-track"') &&
+    panelHtml.includes('class="bar-fill"') &&
+    panelHtml.includes('class="usage-row"')
+  ) {
+    ok("status page renders per-model token usage chart from persisted data");
+  } else {
+    fail("status page did not render persisted token usage chart");
+  }
+  await gw.close();
+
+  const gw2 = await startTestGateway({ maxAttempts: 1, usageStateDir: usageDir });
+  const persisted = await (await fetch(`${gw2.url}/usage`, { signal: AbortSignal.timeout(5000) })).json();
+  if (persisted.totals?.totalTokens === 26 && persisted.models?.[PREFERRED_MODEL_ID]?.requests === 2) {
+    ok("usage history reloaded after gateway restart");
+  } else {
+    fail(`usage history not reloaded: ${JSON.stringify(persisted.totals || null)}`);
+  }
+  await gw2.close();
+} catch (err) {
+  fail(`usage accounting test error: ${err?.message || err}`);
+}
+
+// 7. Missing upstream usage is counted, never estimated.
+try {
+  handler = ({ body }) =>
+    new Response(
+      `data: ${JSON.stringify({
+        id: "chatcmpl-no-usage",
+        object: "chat.completion.chunk",
+        created: Math.floor(Date.now() / 1000),
+        model: body?.model,
+        choices: [{ index: 0, delta: { content: "NO_USAGE_OK" }, finish_reason: "stop" }],
+      })}\n\ndata: [DONE]\n\n`,
+      { status: 200, headers: { "Content-Type": "text/event-stream" } }
+    );
+  const gw = await startTestGateway({ maxAttempts: 1 });
+  const r = await chat(gw);
+  const usage = await (await fetch(`${gw.url}/usage`, { signal: AbortSignal.timeout(5000) })).json();
+  const h = await (await fetch(`${gw.url}/health`, { signal: AbortSignal.timeout(5000) })).json();
+  if (
+    r.res.status === 200 &&
+    usage.totals?.requests === 1 &&
+    usage.totals?.missingUsage === 1 &&
+    usage.totals?.totalTokens === 0 &&
+    usage.models?.[PREFERRED_MODEL_ID]?.missingUsage === 1 &&
+    h.usage?.totals?.missingUsage === 1
+  ) {
+    ok("missing upstream usage is counted as missingUsage without fabricating token numbers");
+  } else {
+    fail(`missing usage accounting mismatch: ${JSON.stringify({ status: r.res.status, usage, healthUsage: h.usage })}`);
+  }
+  await gw.close();
+} catch (err) {
+  fail(`missing usage test error: ${err?.message || err}`);
+}
+
+// 8. OpenCode config sync: exclusive active models, stale cleanup, no-op, backups.
+try {
+  const root = fs.mkdtempSync(path.join(usageTmpRoot, "config-"));
+  const cfgDir = path.join(root, "opencode");
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const cfgFile = path.join(cfgDir, "opencode.json");
+  const catalog = fallbackModelList();
+  const preferred = catalog.find((m) => m.id === PREFERRED_MODEL_ID);
+  const bigPickle = catalog.find((m) => m.id === "big-pickle");
+  if (!preferred || !bigPickle) throw new Error("bundled catalog missing preferred or big-pickle");
+  const modelsA = [preferred, bigPickle];
+  const modelsFileA = path.join(root, "models-a.json");
+  const modelsFileB = path.join(root, "models-b.json");
+  const modelsFileEmpty = path.join(root, "models-empty.json");
+  fs.writeFileSync(modelsFileA, JSON.stringify({ data: modelsA }));
+  fs.writeFileSync(modelsFileB, JSON.stringify({ data: [bigPickle] }));
+  fs.writeFileSync(modelsFileEmpty, JSON.stringify({ data: [] }));
+
+  fs.writeFileSync(
+    cfgFile,
+    JSON.stringify(
+      {
+        $schema: "https://opencode.ai/config.json",
+        model: "free-oc/stale-model-free#max",
+        provider: {
+          "old-local": { options: { baseURL: "http://127.0.0.1:20129/v1" } },
+        },
+        providers: {
+          "free-oc": {
+            name: "Free OC",
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: "http://127.0.0.1:20129/v1", apiKey: "public", provider: "free-oc" },
+            models: { "stale-model-free": { modelID: "stale-model-free" } },
+          },
+          "old-local": {
+            name: "Old Local",
+            settings: { baseURL: "http://127.0.0.1:9999/v1" },
+            models: {},
+          },
+        },
+        disabled_providers: [],
+        agent: { explorer: { model: "old-local/big-pickle" } },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+
+  const env = {
+    ...process.env,
+    HOME: root,
+    XDG_CONFIG_HOME: root,
+    FREE_OC_HOST: "127.0.0.1",
+    FREE_OC_PORT: "20129",
+  };
+  delete env.FREE_OC_MODEL;
+  const configureScript = path.join(import.meta.dir, "configure-opencode.mjs");
+  const runConfigure = (modelsFile) => {
+    const p = Bun.spawnSync({
+      cmd: [process.execPath, configureScript, "--quiet", "--models-file", modelsFile],
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return {
+      code: p.exitCode,
+      stdout: new TextDecoder().decode(p.stdout || new Uint8Array()).trim(),
+      stderr: new TextDecoder().decode(p.stderr || new Uint8Array()).trim(),
+    };
+  };
+  const backupsDir = path.join(root, "backups", "free-oc");
+  const backupCount = () => (fs.existsSync(backupsDir) ? fs.readdirSync(backupsDir).length : 0);
+
+  const r1 = runConfigure(modelsFileA);
+  const cfg1 = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  const ds = cfg1?.providers?.["free-oc"]?.models?.[PREFERRED_MODEL_ID];
+  if (
+    r1.code === 0 &&
+    r1.stdout.includes("changed") &&
+    JSON.stringify(Object.keys(cfg1.providers["free-oc"].models).sort()) ===
+      JSON.stringify(modelsA.map((m) => m.id).sort()) &&
+    !cfg1.providers["old-local"] &&
+    !cfg1.provider &&
+    cfg1.disabled_providers.includes("opencode") &&
+    cfg1.model === `free-oc/${PREFERRED_MODEL_ID}#max` &&
+    cfg1.agent?.explorer?.model === "free-oc/big-pickle" &&
+    ds?.limit?.context === 200000 &&
+    ds?.limit?.output === 32000 &&
+    JSON.stringify(ds?.capabilities?.reasoning?.effort) === JSON.stringify(["low", "high", "max"]) &&
+    JSON.stringify((ds?.variants || []).map((v) => v.id)) === JSON.stringify(["low", "high", "max"]) &&
+    backupCount() === 1
+  ) {
+    ok("config sync drops stale/removed models and old local providers, preserves exact metadata, writes one backup");
+  } else {
+    fail(
+      `config sync first run mismatch: code=${r1.code} stdout=${r1.stdout} stderr=${r1.stderr} backups=${backupCount()} model=${cfg1?.model} models=${JSON.stringify(Object.keys(cfg1?.providers?.["free-oc"]?.models || {}))}`
+    );
+  }
+
+  const r2 = runConfigure(modelsFileA);
+  if (r2.code === 0 && !r2.stdout.includes("changed") && backupCount() === 1) {
+    ok("config sync is a true no-op with no extra backup when config is already current");
+  } else {
+    fail(`config sync no-op mismatch: code=${r2.code} stdout=${r2.stdout} backups=${backupCount()}`);
+  }
+
+  const r3 = runConfigure(modelsFileB);
+  const cfg3 = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  const ids3 = Object.keys(cfg3?.providers?.["free-oc"]?.models || {});
+  if (
+    r3.code === 0 &&
+    r3.stdout.includes("changed") &&
+    JSON.stringify(ids3) === JSON.stringify(["big-pickle"]) &&
+    cfg3.model === "free-oc/big-pickle" &&
+    backupCount() === 2
+  ) {
+    ok("config sync removes deleted models and moves the default to a surviving free model");
+  } else {
+    fail(`config sync removal mismatch: code=${r3.code} model=${cfg3?.model} ids=${JSON.stringify(ids3)} backups=${backupCount()}`);
+  }
+
+  const r4 = runConfigure(modelsFileEmpty);
+  const cfg4 = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  if (r4.code !== 0 && JSON.stringify(Object.keys(cfg4?.providers?.["free-oc"]?.models || {})) === JSON.stringify(["big-pickle"]) && backupCount() === 2) {
+    ok("config sync refuses an empty model list and leaves the existing config untouched");
+  } else {
+    fail(`config sync empty-list guard mismatch: code=${r4.code} stderr=${r4.stderr} backups=${backupCount()}`);
+  }
+} catch (err) {
+  fail(`config sync test error: ${err?.message || err}`);
+}
+
 stub.stop(true);
+try {
+  fs.rmSync(usageTmpRoot, { recursive: true, force: true });
+} catch {}
 console.log("");
 if (failures.length === 0) {
   console.log("ALL OFFLINE SELF-TESTS PASSED");

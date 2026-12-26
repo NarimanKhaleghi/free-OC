@@ -133,13 +133,17 @@ cat <<EOF
 Done. OpenCode is configured to use:
   provider : free-oc (Free OC) -> http://$HOST:$PORT/v1 (apiKey: public)
   model    : free-oc/$DEFAULT_MODEL_ID#max  (max reasoning effort by default)
-  models   : 9 active free models with full metadata
+  models   : active free models with full metadata; auto-synced from discovery
   duplicate built-in opencode provider is disabled
+  usage    : exact persistent per-model token accounting + charts on the status page
 
 Close and reopen OpenCode (or start a new session), then send a message.
 Service status: systemctl --user status $SERVICE_NAME
-Status page:    http://$HOST:$PORT/
+Status page:    http://$HOST:$PORT/  (models, gate, token usage charts)
 Health:         curl -s http://$HOST:$PORT/health
+Usage JSON:     curl -s http://$HOST:$PORT/usage
 Verify:         $BUN_BIN $INSTALL_DIR/scripts/verify.mjs
 Self-test:      $BUN_BIN $INSTALL_DIR/scripts/selftest.mjs
+Doctor:         bash $INSTALL_DIR/scripts/doctor.sh
+Recover/reset:  bash $INSTALL_DIR/scripts/recover.sh
 EOF

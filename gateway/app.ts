@@ -4,6 +4,8 @@
 import dns from "node:dns";
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
+import { spawn } from "node:child_process";
 
 // See server.ts: prefer the healthy IPv4 path when the host is dual-stack.
 try {
@@ -34,6 +36,7 @@ import {
   type ModelInfo,
 } from "./models.ts";
 import { renderPanel } from "./panel.ts";
+import { UsageStore, defaultUsageStateDir, type UsageData } from "./usage.ts";
 
 export const GATEWAY_VERSION = "1.0.0";
 export const GATEWAY_PROVIDER = "free-oc-gateway";
@@ -74,6 +77,7 @@ export interface GatewayState {
     maxAttempts: number;
     fallbackEnabled: boolean;
     fallbackModels: string[];
+    autoSyncConfig: boolean;
   };
   stats: {
     requests: number;
@@ -89,6 +93,7 @@ export interface GatewayState {
   };
   models: ModelInfo[];
   modelsSource: "bundled" | "catalog";
+  usage: UsageData;
 }
 
 export interface Logger {
@@ -111,6 +116,8 @@ export interface StartGatewayOptions {
   maxAttempts?: number;
   fallbackEnabled?: boolean;
   fallbackModels?: string[];
+  autoSyncConfig?: boolean;
+  usageStateDir?: string | null;
 }
 
 export interface RunningGateway {
@@ -401,8 +408,14 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
     fallbackModels: options.fallbackModels ?? (process.env.FREE_OC_FALLBACK_MODELS
       ? process.env.FREE_OC_FALLBACK_MODELS.split(",").map((s) => s.trim()).filter(Boolean)
       : DEFAULT_FALLBACK_MODELS),
+    autoSyncConfig: options.autoSyncConfig ?? process.env.FREE_OC_AUTO_SYNC_CONFIG !== "0",
   };
   const pacer = new RequestPacer(config.maxConcurrency, config.minIntervalMs);
+  const usageStateDir =
+    options.usageStateDir === undefined
+      ? process.env.FREE_OC_USAGE_STATE_DIR || defaultUsageStateDir()
+      : options.usageStateDir;
+  const usageStore = new UsageStore(usageStateDir);
 
   const state: GatewayState = {
     runtime: `bun/${(globalThis as any).Bun?.version || process.versions.bun || process.version}`,
@@ -411,7 +424,13 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
     gate: { status: "unknown", lastSuccessAt: null, lastError: null },
     models: options.models ? options.models.map((m) => ({ ...m })) : fallbackModelList(),
     modelsSource: "bundled",
+    usage: usageStore.snapshot(),
   };
+
+  function recordUsage(modelId: string, usage: unknown): void {
+    usageStore.record(modelId, usage);
+    state.usage = usageStore.snapshot();
+  }
 
   function modelInfo(id: string): ModelInfo | null {
     return state.models.find((m) => m.id === id) || null;
@@ -430,6 +449,57 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
     else state.gate.status = "error";
   }
 
+  let configSyncInFlight = false;
+
+  async function syncOpencodeConfig(models: ModelInfo[]): Promise<void> {
+    if (!config.autoSyncConfig || configSyncInFlight) return;
+    const script = path.resolve(import.meta.dir, "..", "scripts", "configure-opencode.mjs");
+    if (!fs.existsSync(script)) return;
+    configSyncInFlight = true;
+    let tmpDir: string | null = null;
+    try {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "free-oc-models-"));
+      const modelsFile = path.join(tmpDir, "models.json");
+      const payload = {
+        data: models.map((m) => ({
+          ...m,
+          object: "model",
+          created: 0,
+          owned_by: "opencode",
+          package: opencodePackageFor(m),
+          variants: variantsForModel(m),
+        })),
+      };
+      fs.writeFileSync(modelsFile, JSON.stringify(payload), { mode: 0o600 });
+      const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(process.execPath, [script, "--quiet", "--models-file", modelsFile], {
+          env: process.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += String(d)));
+        child.stderr.on("data", (d) => (stderr += String(d)));
+        child.on("error", (err) => resolve({ code: 1, stdout, stderr: String(err?.message || err) }));
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+      if (result.code !== 0) {
+        logger.warn(`[free-oc] OpenCode config auto-sync failed: ${result.stderr.trim().slice(0, 300)}`);
+      } else if (result.stdout.includes("changed")) {
+        logger.info("[free-oc] OpenCode model catalog config auto-synced with discovered free models");
+      }
+    } catch (err: any) {
+      logger.warn(`[free-oc] OpenCode config auto-sync skipped: ${err?.message || err}`);
+    } finally {
+      configSyncInFlight = false;
+      if (tmpDir) {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  }
+
   async function refreshModels(): Promise<void> {
     try {
       const found = await discoverFreeModels(upstreamBase, catalogUrl, userAgent);
@@ -438,6 +508,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
       state.models = found;
       state.modelsSource = "catalog";
       if (before !== after) logger.info(`[free-oc] models refreshed: ${found.length} free models (${after})`);
+      void syncOpencodeConfig(found);
     } catch (err: any) {
       logger.warn(`[free-oc] model discovery skipped (${err?.message || err}); using bundled catalog`);
     }
@@ -546,6 +617,12 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
       : projectId;
 
     state.stats.requests += 1;
+    let recordedUsage = false;
+    const recordRequestUsage = (modelId: string, usage: unknown) => {
+      if (recordedUsage) return;
+      recordedUsage = true;
+      recordUsage(modelId, usage);
+    };
 
     const abortController = new AbortController();
     const timeout = setTimeout(() => abortController.abort(new Error("upstream timeout")), UPSTREAM_TIMEOUT_MS);
@@ -691,6 +768,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
         // Rare non-SSE success: proxy JSON or adapt to client stream mode.
         const text = await upstream.text();
         const json = safeParseJson(text);
+        recordRequestUsage(activeTarget.model, json?.usage ?? null);
         if (clientStream) {
           res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
@@ -732,6 +810,8 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
         });
         let doneSent = false;
         let streamError: LastErrorInfo | null = null;
+        let lastUsage: unknown = null;
+        let streamHadError = false;
 
         const forwardEvents = (events: ReturnType<SseDecoder["push"]>) => {
           for (const event of events) {
@@ -744,6 +824,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
             }
             if (!event.json) continue;
             if (event.json.error) {
+              streamHadError = true;
               const text = JSON.stringify(event.json);
               streamError = {
                 at: new Date().toISOString(),
@@ -759,6 +840,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
               res.write(`data: ${text}\n\n`);
               continue;
             }
+            if (event.json.usage && typeof event.json.usage === "object") lastUsage = event.json.usage;
             const transformed = restoreToolAliasesInEvent(event.json, prepared!.aliasToOriginal);
             const isUsageOnlyChunk =
               transformed.usage &&
@@ -784,6 +866,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
             clientAborted = true;
             return;
           }
+          streamHadError = true;
           logger.warn(`[free-oc] upstream stream read error: ${err?.message || err}`);
           if (!res.writableEnded) {
             const payload = { error: { message: String(err?.message || err), type: "stream_error", code: 502 } };
@@ -794,6 +877,7 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
             await reader.cancel();
           } catch {}
         }
+        if (!streamHadError) recordRequestUsage(activeTarget.model, lastUsage);
         if (!doneSent && !res.writableEnded) res.write("data: [DONE]\n\n");
         if (!res.writableEnded) res.end();
         return;
@@ -874,7 +958,9 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
         jsonResponse(res, 502, { error: { message: errInfo.message, type: errInfo.type, code: 502 } }, extraHeaders);
         return;
       }
-      jsonResponse(res, 200, aggregator.finalize(), extraHeaders);
+      const finalJson = aggregator.finalize();
+      recordRequestUsage(activeTarget.model, (finalJson as any).usage ?? null);
+      jsonResponse(res, 200, finalJson, extraHeaders);
     } finally {
       clearTimeout(timeout);
       res.off("close", onClose);
@@ -902,6 +988,8 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
         minIntervalMs: config.minIntervalMs,
         fallbackEnabled: config.fallbackEnabled,
         fallbackModels: config.fallbackModels,
+        autoSyncConfig: config.autoSyncConfig,
+        usageFile: usageStore.filePath,
         host,
         port: (server.address() as any)?.port || requestedPort,
       });
@@ -926,13 +1014,32 @@ export async function startGateway(options: StartGatewayOptions = {}): Promise<R
         sessions: sessions.size,
         stats: state.stats,
         gate: state.gate,
+        usage: {
+          since: state.usage.since,
+          updatedAt: state.usage.updatedAt,
+          totals: state.usage.totals,
+        },
         config: {
           maxConcurrency: config.maxConcurrency,
           minIntervalMs: config.minIntervalMs,
           maxAttempts: config.maxAttempts,
           fallbackEnabled: config.fallbackEnabled,
           fallbackModels: config.fallbackModels,
+          autoSyncConfig: config.autoSyncConfig,
         },
+      });
+      return;
+    }
+
+    if (req.method === "GET" && (pathname === "/usage" || pathname === "/v1/usage")) {
+      const snapshot = usageStore.snapshot();
+      jsonResponse(res, 200, {
+        object: "usage",
+        provider: GATEWAY_PROVIDER,
+        version: GATEWAY_VERSION,
+        filePath: usageStore.filePath,
+        activeModels: state.models.map((m) => ({ id: m.id, name: m.name })),
+        ...snapshot,
       });
       return;
     }

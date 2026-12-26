@@ -2,6 +2,9 @@
 // Merge the local Free OC provider into OpenCode's opencode.json.
 // Preserves unrelated keys (MCP servers, permissions, other agents, ...).
 // Model metadata and variants mirror https://models.opencode.ai/api.json.
+// The active model list is authoritative: models removed upstream disappear
+// from the Free OC provider on the next sync (gateway discovery, doctor,
+// recover, or install).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,15 +17,37 @@ const HOME = process.env.HOME || os.homedir();
 const configDir = process.env.XDG_CONFIG_HOME
   ? path.join(process.env.XDG_CONFIG_HOME, "opencode")
   : path.join(HOME, ".config", "opencode");
-const configFile = process.argv[2] || path.join(configDir, "opencode.json");
 
+const args = process.argv.slice(2);
+let configArg = null;
+let modelsFileArg = null;
+let quiet = false;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--quiet" || arg === "-q") quiet = true;
+  else if (arg === "--models-file") modelsFileArg = args[++i] || "";
+  else if (arg.startsWith("--models-file=")) modelsFileArg = arg.slice("--models-file=".length);
+  else if (arg === "--config") configArg = args[++i] || null;
+  else if (arg.startsWith("--config=")) configArg = arg.slice("--config=".length);
+  else if (!arg.startsWith("-")) configArg = arg;
+}
+
+const configFile = configArg || path.join(configDir, "opencode.json");
 const host = process.env.FREE_OC_HOST || "127.0.0.1";
 const port = process.env.FREE_OC_PORT || "20129";
 const baseURL = process.env.FREE_OC_BRIDGE_URL || `http://${host}:${port}/v1`;
 const providerId = "free-oc";
 const preferredModelId = "deepseek-v4.1-flash-free";
 const defaultVariant = "max"; // DeepSeek V4.1 Flash: reasoning effort max by default
-const modelRef = process.env.FREE_OC_MODEL || `${providerId}/${preferredModelId}#${defaultVariant}`;
+
+function log(...values) {
+  if (!quiet) console.log(...values);
+}
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
 
 function displayName(id) {
   return id
@@ -118,6 +143,30 @@ function loadFallbackCatalog() {
   }
 }
 
+function loadModelInputFile(file) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    fail(`Cannot read models file ${file}: ${err.message}`);
+  }
+  const list = Array.isArray(raw) ? raw : raw?.data;
+  const valid = Array.isArray(list) ? list.filter((m) => m && typeof m.id === "string") : [];
+  if (valid.length === 0) fail(`Models file ${file} contains no active models; refusing to wipe config`);
+  return valid;
+}
+
+async function resolveActiveModels() {
+  if (modelsFileArg) {
+    return { list: loadModelInputFile(modelsFileArg), source: "models-file" };
+  }
+  const discovered = await fetchGatewayModels();
+  if (discovered.length > 0) return { list: discovered, source: "gateway" };
+  const fallback = loadFallbackCatalog();
+  if (fallback.length === 0) fail("No models available from gateway or bundled catalog");
+  return { list: fallback, source: "bundled-catalog" };
+}
+
 function loadConfig() {
   if (!fs.existsSync(configFile)) return { $schema: "https://opencode.ai/config.json" };
   const raw = fs.readFileSync(configFile, "utf8");
@@ -132,31 +181,45 @@ function loadConfig() {
 
 function backupConfig() {
   if (!fs.existsSync(configFile)) return null;
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "");
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(".", "");
   const dir = path.join(HOME, "backups", "free-oc");
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const target = path.join(dir, `opencode.json.${stamp}.bak`);
+  let target = path.join(dir, `opencode.json.${stamp}.bak`);
+  for (let n = 1; fs.existsSync(target); n++) {
+    target = path.join(dir, `opencode.json.${stamp}-${n}.bak`);
+  }
   fs.copyFileSync(configFile, target);
   fs.chmodSync(target, 0o600);
   return target;
 }
 
-function isLegacyLocalProvider(id, entry) {
-  if (id === "opencode-free" || id === "opencode-zen" || id === "9router") return true;
-  const url = entry && typeof entry === "object"
-    ? (entry.options?.baseURL || entry.settings?.baseURL)
+function isLocalURL(url) {
+  return typeof url === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
+}
+
+function providerURL(entry) {
+  return entry && typeof entry === "object"
+    ? entry.options?.baseURL || entry.settings?.baseURL || null
     : null;
-  return typeof url === "string" && url.includes("127.0.0.1");
+}
+
+function isLocalProvider(entry) {
+  return isLocalURL(providerURL(entry));
+}
+
+function isLegacySingularProvider(id, entry) {
+  // The singular `provider` map is the legacy schema. Drop its local gateway
+  // entry (including an older `free-oc` entry) as well as other local entries.
+  return id === providerId || isLocalProvider(entry);
 }
 
 const config = loadConfig();
-const backup = backupConfig();
+const { list: activeList, source: modelsSource } = await resolveActiveModels();
 
-// Prefer the live metadata served by the local gateway; fall back to the
-// bundled catalog snapshot when the gateway is not reachable yet.
-const discovered = await fetchGatewayModels();
+// Authoritative active set: if the gateway/file reports 9 models, those exact
+// 9 are used (no stale union with the bundled catalog). Removed models vanish.
 const byId = new Map();
-for (const raw of [...loadFallbackCatalog(), ...discovered]) {
+for (const raw of activeList) {
   byId.set(raw.id, raw);
 }
 const ids = [...byId.keys()].sort((a, b) => {
@@ -167,17 +230,24 @@ const ids = [...byId.keys()].sort((a, b) => {
 
 const models = {};
 for (const id of ids) models[id] = buildModelEntry(byId.get(id));
+const hasPreferred = Boolean(models[preferredModelId]);
+const defaultModelId = hasPreferred ? preferredModelId : ids[0];
+const defaultRef = hasPreferred
+  ? `${providerId}/${preferredModelId}#${defaultVariant}`
+  : `${providerId}/${defaultModelId}`;
+const modelRef = process.env.FREE_OC_MODEL || defaultRef;
 
-// Drop older local provider entries talking to the same gateway.
+// Drop older local provider entries (including the legacy singular schema and
+// entries talking to another loopback port).
 if (config.provider && typeof config.provider === "object") {
   for (const [id, entry] of Object.entries(config.provider)) {
-    if (id !== providerId && isLegacyLocalProvider(id, entry)) delete config.provider[id];
+    if (isLegacySingularProvider(id, entry)) delete config.provider[id];
   }
   if (Object.keys(config.provider).length === 0) delete config.provider;
 }
 if (config.providers && typeof config.providers === "object") {
   for (const [id, entry] of Object.entries(config.providers)) {
-    if (id !== providerId && isLegacyLocalProvider(id, entry)) delete config.providers[id];
+    if (id !== providerId && isLocalProvider(entry)) delete config.providers[id];
   }
 }
 if (!config.providers || typeof config.providers !== "object") config.providers = {};
@@ -195,23 +265,47 @@ const disabled = new Set(Array.isArray(config.disabled_providers) ? config.disab
 disabled.add("opencode");
 config.disabled_providers = [...disabled];
 
-config.model = modelRef;
+// Preserve a valid user-chosen Free OC model across automatic syncs; set the
+// default (DeepSeek #max) when the current value is missing, legacy or removed.
+const currentModel = typeof config.model === "string" ? config.model : "";
+const currentTail = currentModel.startsWith(`${providerId}/`)
+  ? currentModel.slice(providerId.length + 1).split("#")[0]
+  : "";
+if (process.env.FREE_OC_MODEL || !currentModel || !models[currentTail]) {
+  config.model = modelRef;
+} else if (currentModel === `${providerId}/${preferredModelId}` && hasPreferred) {
+  config.model = `${providerId}/${preferredModelId}#${defaultVariant}`;
+}
+
 if (config.agent && typeof config.agent === "object") {
   for (const [name, agent] of Object.entries(config.agent)) {
     if (!agent || typeof agent !== "object" || !agent.model) continue;
     const value = String(agent.model);
-    if (
-      name === "explorer" ||
-      /^(9router|opencode-zen|opencode|free-oc|opencode-free)\//.test(value)
-    ) {
-      const slash = value.indexOf("/");
-      const tail = slash >= 0 ? value.slice(slash + 1).split("#")[0] : "";
-      agent.model = models[tail]
-        ? `${providerId}/${tail}${tail === preferredModelId ? `#${defaultVariant}` : ""}`
-        : modelRef;
+    const slash = value.indexOf("/");
+    const tail = slash >= 0 ? value.slice(slash + 1).split("#")[0] : "";
+    if (!value.startsWith(`${providerId}/`) && models[tail]) {
+      // Point stale references to any old provider at the matching local model.
+      agent.model = `${providerId}/${tail}${tail === preferredModelId && hasPreferred ? `#${defaultVariant}` : ""}`;
+      continue;
+    }
+    if (name === "explorer" && !value.startsWith(`${providerId}/`)) {
+      agent.model = modelRef;
+    } else if (value.startsWith(`${providerId}/`) && !models[tail]) {
+      agent.model = modelRef;
     }
   }
 }
+
+const nextText = JSON.stringify(config, null, 2) + "\n";
+const previousText = fs.existsSync(configFile) ? fs.readFileSync(configFile, "utf8") : null;
+if (previousText === nextText) {
+  if (quiet) process.exit(0);
+  console.log(`Configured ${configFile}`);
+  console.log(`  already up to date (${Object.keys(models).length} models from ${modelsSource})`);
+  process.exit(0);
+}
+
+const backup = backupConfig();
 
 fs.mkdirSync(path.dirname(configFile), { recursive: true });
 let mode = 0o644;
@@ -219,12 +313,16 @@ try {
   mode = fs.statSync(configFile).mode & 0o777;
 } catch {}
 const tmp = `${configFile}.free-oc.tmp.${process.pid}`;
-fs.writeFileSync(tmp, JSON.stringify(config, null, 2) + "\n", { mode });
+fs.writeFileSync(tmp, nextText, { mode });
 fs.renameSync(tmp, configFile);
 
+if (quiet) {
+  console.log("changed");
+  process.exit(0);
+}
 console.log(`Configured ${configFile}`);
 console.log(`  provider: ${providerId} (Free OC) -> ${baseURL} (apiKey: public)`);
 console.log(`  default model: ${config.model}`);
-console.log(`  models: ${Object.keys(models).length} (full metadata + all reasoning variants)`);
+console.log(`  models: ${Object.keys(models).length} (active catalog source: ${modelsSource})`);
 console.log(`  disabled duplicate built-in provider: opencode`);
 if (backup) console.log(`  backup: ${backup}`);

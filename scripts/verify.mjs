@@ -37,6 +37,16 @@ function sameArray(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+function isLocalURL(url) {
+  return typeof url === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
+}
+
+function providerURL(entry) {
+  return entry && typeof entry === "object"
+    ? entry.options?.baseURL || entry.settings?.baseURL || null
+    : null;
+}
+
 console.log("== Free OC verification ==");
 
 let health = null;
@@ -57,6 +67,16 @@ try {
     ok(`anti-429 pacing configured: max ${health.config.maxConcurrency} concurrent, ${health.config.minIntervalMs} ms spacing, ${health.config.maxAttempts} attempts`);
   } else {
     fail(`pacing config missing in /health: ${JSON.stringify(health?.config || null)}`);
+  }
+  if (typeof health?.config?.autoSyncConfig === "boolean") {
+    ok(`OpenCode config auto-sync is ${health.config.autoSyncConfig ? "enabled (startup + hourly discovery)" : "disabled"}`);
+  } else {
+    fail(`autoSyncConfig missing in /health: ${JSON.stringify(health?.config || null)}`);
+  }
+  if (health?.usage?.totals && typeof health.usage.totals.totalTokens === "number" && typeof health.usage.since === "string") {
+    ok(`/health exposes usage summary (${health.usage.totals.requests} responses, ${health.usage.totals.totalTokens} tokens since ${health.usage.since})`);
+  } else {
+    fail(`usage summary missing in /health: ${JSON.stringify(health?.usage || null)}`);
   }
   const gate = health?.gate?.status;
   if (gate === "open" || gate === "unknown") {
@@ -81,9 +101,11 @@ try {
     html.includes("Free OC Gateway") &&
     html.includes("DeepSeek V4.1 Flash 1214 Free") &&
     html.includes("Model catalog") &&
-    html.includes("Gateway configuration")
+    html.includes("Gateway configuration") &&
+    html.includes("Token usage") &&
+    html.includes("Usage by model")
   ) {
-    ok("English status page at / is served with the live model catalog");
+    ok("English status page at / is served with the live model catalog and token usage chart");
   } else {
     fail(`status page check failed (HTTP ${r.res.status}, content-type=${r.res.headers.get("content-type")})`);
   }
@@ -252,6 +274,82 @@ try {
   fail(`stream chat error: ${err.message}`);
 }
 
+// Persistent token usage endpoint: exact per-model accounting from upstream usage.
+try {
+  const r = await request(`${baseURL}/usage`, {}, 8000);
+  const usage = r.json || {};
+  const total = usage.totals || {};
+  const modelUsage = usage.models?.[model] || {};
+  const modelTotals = Object.values(usage.models || {});
+  const summedTokens = modelTotals.reduce((sum, m) => sum + Number(m?.totalTokens || 0), 0);
+  const summedMissing = modelTotals.reduce((sum, m) => sum + Number(m?.missingUsage || 0), 0);
+  const rV1 = await request(`${baseURL}/v1/usage`, {}, 8000);
+  const usageV1 = rV1.json || {};
+  const activeIds = (usage.activeModels || []).map((m) => m.id).sort();
+  const liveIds = liveModels.map((m) => m.id).sort();
+  const precise =
+    Number(total.totalTokens) === summedTokens &&
+    Number(total.missingUsage) === summedMissing &&
+    Number(total.promptTokens) + Number(total.completionTokens) === Number(total.totalTokens) &&
+    Number(total.cachedTokens) <= Number(total.promptTokens) &&
+    Number(total.reasoningTokens) <= Number(total.completionTokens) &&
+    sameArray(activeIds, liveIds);
+  if (
+    r.res.status === 200 &&
+    usage.object === "usage" &&
+    Number(total.requests) >= 2 &&
+    Number(modelUsage.requests) >= 1 &&
+    Number(total.totalTokens) > 0 &&
+    Number(modelUsage.totalTokens) > 0 &&
+    typeof usage.filePath === "string" &&
+    usage.filePath.endsWith("usage.json") &&
+    precise &&
+    rV1.res.status === 200 &&
+    usageV1.totals?.totalTokens === total.totalTokens &&
+    usageV1.models?.[model]?.requests === modelUsage.requests
+  ) {
+    ok(
+      `token usage tracked exactly: ${total.totalTokens} tokens, ${total.requests} responses, ` +
+        `${modelUsage.totalTokens} tokens for ${model} (prompt/cached/completion/reasoning); /v1/usage matches`
+    );
+  } else {
+    fail(
+      `token usage mismatch: ${JSON.stringify({
+        status: r.res.status,
+        v1Status: rV1.res.status,
+        filePath: usage.filePath,
+        precise,
+        totals: total,
+        model: modelUsage,
+        activeIdsMatch: sameArray(activeIds, liveIds),
+      })}`
+    );
+  }
+} catch (err) {
+  fail(`/usage error: ${err.message}`);
+}
+
+// After tracked requests, the status page must render chart bars and breakdown rows.
+try {
+  const page = await request(`${baseURL}/`, { headers: { Accept: "text/html" } }, 8000);
+  const html = page.text || "";
+  if (
+    page.res.status === 200 &&
+    html.includes('class="usage-row"') &&
+    html.includes('class="bar-track"') &&
+    html.includes('class="bar-fill"') &&
+    html.includes('id="usageTable"') &&
+    html.includes(model) &&
+    html.includes("bar-seg")
+  ) {
+    ok(`status page renders per-model token usage bars and breakdown table for ${model}`);
+  } else {
+    fail(`status page usage chart missing after tracked requests (HTTP ${page.res.status})`);
+  }
+} catch (err) {
+  fail(`status page usage chart error: ${err.message}`);
+}
+
 // Gate should now be open after successful requests.
 try {
   const h = await request(`${baseURL}/health`, {}, 5000);
@@ -275,7 +373,11 @@ try {
   const liveIds = liveModels.map((m) => m.id).sort();
   const ds = provider?.models?.[model];
   const dsVariants = (ds?.variants || []).map((v) => v.id);
-  const legacyGone = !cfg?.provider?.["opencode-free"] && !cfg?.providers?.["opencode-free"];
+  const staleLocalProvider =
+    Object.entries(cfg?.provider || {}).some(([id, entry]) => id === "free-oc" || isLocalURL(providerURL(entry))) ||
+    Object.entries(cfg?.providers || {}).some(
+      ([id, entry]) => id !== "free-oc" && isLocalURL(providerURL(entry))
+    );
   if (
     provider?.name === "Free OC" &&
     provider?.package === "@opencode/ai/providers/openai-compatible" &&
@@ -293,11 +395,11 @@ try {
     provider?.models?.["muse-ember-1.1-free"]?.package === "@opencode/ai/providers/openai/responses" &&
     cfg.model === expectedRef &&
     disabled.includes("opencode") &&
-    legacyGone
+    !staleLocalProvider
   ) {
-    ok(`OpenCode config OK: ${configFile} (default ${cfg.model}, duplicate built-in disabled)`);
+    ok(`OpenCode config OK: ${configFile} (default ${cfg.model}, duplicate built-in disabled, no stale local providers)`);
   } else {
-    fail(`OpenCode config mismatch at ${configFile}: ${JSON.stringify({ model: cfg.model, provider: provider?.name, mode: provider?.settings?.baseURL, modelCount: modelIds.length, dsVariants, disabled })}`);
+    fail(`OpenCode config mismatch at ${configFile}: ${JSON.stringify({ model: cfg.model, provider: provider?.name, mode: provider?.settings?.baseURL, modelCount: modelIds.length, dsVariants, disabled, staleLocalProvider })}`);
   }
 } catch (err) {
   fail(`OpenCode config error: ${err.message}`);
