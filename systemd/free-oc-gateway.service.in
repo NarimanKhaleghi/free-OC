@@ -1,0 +1,16 @@
+[Unit]
+Description=Free OC local gateway (OpenCode free models over Bun)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=@HOME@
+ExecStart=@BUN@ @GATEWAY@
+Restart=always
+RestartSec=2
+Environment=FREE_OC_HOST=@HOST@
+Environment=FREE_OC_PORT=@PORT@
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
