@@ -232,6 +232,53 @@ export function renderPanel(state: GatewayState, opts: PanelOptions): string {
     ? `Enabled (${opts.fallbackModels.length} free models, in order)`
     : "Disabled";
   const autoSyncText = opts.autoSyncConfig ? "Enabled (hourly discovery + startup)" : "Disabled";
+  const sessionRotationText = state.config.rotateSessionPerRequest
+    ? "Enabled (fresh upstream session per request and per retry)"
+    : "Retries only (session reused while active)";
+  const lanes = state.egress.lanes || [];
+  const quota = state.egress.quota;
+  const activeCooldowns = quota?.cooldowns || [];
+  const laneBlocks = quota?.laneBlocks || [];
+  const laneRows = lanes
+    .map((lane) => {
+      const isLast = lane.id === state.egress.lastLaneId;
+      return `<tr class="${isLast ? "featured" : ""}">
+        <td><div class="model-name mono">${esc(lane.id)} ${isLast ? '<span class="badge">LAST USED</span>' : ""}</div></td>
+        <td class="mono small">${esc(lane.kind)}</td>
+        <td class="num">${lane.family ? `IPv${esc(lane.family)}` : "system"}</td>
+        <td class="small">${lane.boundLocalAddress ? "bound local source" : "default route"}</td>
+        <td class="small">${lane.proxy ? "configured proxy (hidden)" : "direct"}</td>
+      </tr>`;
+    })
+    .join("\n");
+  const cooldownRows = activeCooldowns
+    .map(
+      (c) => `<tr>
+        <td class="mono small">${esc(c.model)}</td>
+        <td class="mono small">${esc(c.lane)}</td>
+        <td class="small">${esc(c.category)} · HTTP ${esc(c.status)} ${esc(c.type)}</td>
+        <td class="num">${esc(c.failures)}</td>
+        <td class="num">${esc(c.retryAfterSec)}s</td>
+        <td class="mono small">${esc(formatTimestamp(c.until))}</td>
+      </tr>`
+    )
+    .join("\n");
+  const laneBlockRows = laneBlocks
+    .map(
+      (b) => `<tr>
+        <td class="mono small">${esc(b.lane)}</td>
+        <td class="small">${esc(b.category)}</td>
+        <td class="num">${esc(b.failures)}</td>
+        <td class="num">${esc(b.retryAfterSec)}s</td>
+        <td class="mono small">${esc(formatTimestamp(b.until))}</td>
+      </tr>`
+    )
+    .join("\n");
+  const cooldownHtml =
+    activeCooldowns.length === 0 && laneBlockRows.length === 0
+      ? `<div class="muted">No active cooldowns. Failed free-model lanes cool down independently and persist in <span class="mono">quota.json</span>.</div>`
+      : `${laneBlockRows ? `<h3 style="margin:4px 0 10px;font-size:13px;font-weight:600">Lane-wide blocks</h3><div class="table-scroll"><table><thead><tr><th>Egress lane</th><th>Category</th><th>Failures</th><th>Retry after</th><th>Until</th></tr></thead><tbody>${laneBlockRows}</tbody></table></div>` : ""}
+         ${cooldownRows ? `<h3 style="margin:14px 0 10px;font-size:13px;font-weight:600">Model × lane cooldowns</h3><div class="table-scroll"><table><thead><tr><th>Model</th><th>Egress lane</th><th>Error</th><th>Failures</th><th>Retry after</th><th>Until</th></tr></thead><tbody>${cooldownRows}</tbody></table></div>` : ""}`;
   const usage = state.usage;
   const usageRows = buildUsageRows(models, usage);
   const usageFileDisplay = opts.usageFile
@@ -327,6 +374,9 @@ export function renderPanel(state: GatewayState, opts: PanelOptions): string {
       <div class="card"><div class="k">Completed</div><div class="v" id="statCompleted">${state.stats.completed}</div></div>
       <div class="card"><div class="k">Failed</div><div class="v" id="statFailed">${state.stats.failed}</div></div>
       <div class="card"><div class="k">Session retries</div><div class="v" id="statRetries">${state.stats.retries}</div></div>
+      <div class="card"><div class="k">Session rotations</div><div class="v" id="statSessionRotations">${state.stats.sessionRotations}</div></div>
+      <div class="card"><div class="k">Lane rotations</div><div class="v" id="statLaneRotations">${state.stats.laneRotations}</div></div>
+      <div class="card"><div class="k">Circuit skips</div><div class="v" id="statCircuitSkips">${state.stats.circuitSkips}</div></div>
       <div class="card"><div class="k">Fallback switches</div><div class="v" id="statFallbacks">${state.stats.fallbacks}</div></div>
       <div class="card"><div class="k">Active models</div><div class="v" id="statModels">${models.length}</div></div>
       <div class="card"><div class="k">Last success</div><div class="v small mono" id="statSuccess">${esc(formatTimestamp(state.gate.lastSuccessAt))}</div></div>
@@ -344,7 +394,26 @@ export function renderPanel(state: GatewayState, opts: PanelOptions): string {
         <div><span>Request pacing</span><span class="mono">max ${opts.maxConcurrency} concurrent · ${opts.minIntervalMs} ms spacing</span></div>
         <div><span>Automatic model fallback</span><span class="small">${esc(fallbackText)}</span></div>
         <div><span>OpenCode config auto-sync</span><span class="small">${esc(autoSyncText)}</span></div>
+        <div><span>Session rotation</span><span class="small">${esc(sessionRotationText)}</span></div>
+        <div><span>Egress lanes</span><span class="mono">${lanes.length} configured · last used ${esc(state.egress.lastLaneId || "—")}</span></div>
+        <div><span>Free-model cooldowns</span><span class="mono">${activeCooldowns.length} active${quota?.nextAvailableAt ? ` · next ${esc(formatTimestamp(quota.nextAvailableAt))}` : ""}</span></div>
       </div>
+    </section>
+
+    <section>
+      <h2>Egress lanes &amp; quota cooldowns <span class="muted small">(session/IP rotation · loopback-only gate)</span></h2>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Lane</th><th>Kind</th><th>Family</th><th>Source binding</th><th>Transport</th></tr></thead>
+          <tbody>${laneRows}</tbody>
+        </table>
+      </div>
+      ${cooldownHtml}
+      <p class="usage-meta">
+        The gateway rotates fresh upstream sessions, rotates free models on fallback, and round-robins requests across these egress lanes.
+        Cooldowns honor the upstream <span class="mono">Retry-After</span> and are persisted so restarts fail fast instead of hammering a limited lane.
+        Upstream server-side free-usage quotas, region blocks and abuse enforcement remain authoritative and cannot be reset locally.
+      </p>
     </section>
 
     <section>
@@ -538,6 +607,9 @@ export function renderPanel(state: GatewayState, opts: PanelOptions): string {
           document.getElementById('statCompleted').textContent = j.stats.completed;
           document.getElementById('statFailed').textContent = j.stats.failed;
           document.getElementById('statRetries').textContent = j.stats.retries;
+          document.getElementById('statSessionRotations').textContent = j.stats.sessionRotations;
+          document.getElementById('statLaneRotations').textContent = j.stats.laneRotations;
+          document.getElementById('statCircuitSkips').textContent = j.stats.circuitSkips;
           document.getElementById('statFallbacks').textContent = j.stats.fallbacks;
           document.getElementById('statModels').textContent = j.models.length;
           document.getElementById('statSuccess').textContent = j.gate.lastSuccessAt ? j.gate.lastSuccessAt.replace('T',' ').slice(0,19) + ' UTC' : '—';

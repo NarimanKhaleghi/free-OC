@@ -134,14 +134,20 @@ Done. OpenCode is configured to use:
   provider : free-oc (Free OC) -> http://$HOST:$PORT/v1 (apiKey: public)
   model    : free-oc/$DEFAULT_MODEL_ID#max  (max reasoning effort by default)
   models   : active free models with full metadata; auto-synced from discovery
-  duplicate built-in opencode provider is disabled
+  official OpenCode provider/models left untouched and enabled
+  user config (MCP servers, agents, providers, model choice) preserved
   usage    : exact persistent per-model token accounting + charts on the status page
+  rotation : fresh session per request/retry + IPv4/IPv6 egress lane round-robin
+  quota    : persistent cooldown ledger + fail-fast circuit breaker (honest Retry-After)
+  adapters : /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens
+  state    : ~/.local/state/free-oc/{usage,quota,fingerprint}.json (auto-captured)
 
 Close and reopen OpenCode (or start a new session), then send a message.
 Service status: systemctl --user status $SERVICE_NAME
 Status page:    http://$HOST:$PORT/  (models, gate, token usage charts)
 Health:         curl -s http://$HOST:$PORT/health
 Usage JSON:     curl -s http://$HOST:$PORT/usage
+Quota JSON:     curl -s http://$HOST:$PORT/quota
 Verify:         $BUN_BIN $INSTALL_DIR/scripts/verify.mjs
 Self-test:      $BUN_BIN $INSTALL_DIR/scripts/selftest.mjs
 Doctor:         bash $INSTALL_DIR/scripts/doctor.sh

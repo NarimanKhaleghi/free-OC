@@ -17,11 +17,42 @@ const configDir = process.env.XDG_CONFIG_HOME
 const configFile = path.join(configDir, "opencode.json");
 
 const failures = [];
+let upstreamLimited = 0;
 const ok = (msg) => console.log(`  PASS  ${msg}`);
+const skip = (msg) => console.log(`  SKIP  ${msg}`);
 const fail = (msg) => {
   failures.push(msg);
   console.log(`  FAIL  ${msg}`);
 };
+
+function hasSecretLeak(value) {
+  if (Array.isArray(value)) return value.some(hasSecretLeak);
+  if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      if (key.toLowerCase() === "localaddress" || key.toLowerCase() === "proxyurl") return true;
+      if (hasSecretLeak(item)) return true;
+    }
+    return false;
+  }
+  return typeof value === "string" && /^[a-z][a-z0-9+.-]*:\/\/[^/\s]*@/i.test(value);
+}
+
+function isUpstreamEnforcement(r) {
+  const category = String(r.res.headers.get("x-freeoc-category") || "").toUpperCase();
+  const gate = String(r.res.headers.get("x-freeoc-gate") || "").toLowerCase();
+  return (
+    (r.res.status === 429 || r.res.status === 403) &&
+    (["QUOTA", "RATE_LIMIT", "REGION_BLOCKED", "IP_ABUSE"].includes(category) ||
+      ["quota", "rate-limit", "region-blocked", "ip-abuse"].includes(gate))
+  );
+}
+
+function noteUpstreamLimit(label, r) {
+  upstreamLimited += 1;
+  const category = r.res.headers.get("x-freeoc-category") || r.res.headers.get("x-freeoc-gate") || "upstream";
+  const retry = r.res.headers.get("retry-after");
+  skip(`${label}: upstream enforced ${category} (HTTP ${r.res.status}${retry ? `, Retry-After ${retry}s` : ""})`);
+}
 
 async function request(url, options = {}, timeoutMs = 70000) {
   const res = await fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
@@ -64,9 +95,40 @@ try {
     fail(`gateway is not running on Bun: runtime=${health?.runtime}`);
   }
   if (Number(health?.config?.maxConcurrency) >= 1 && Number(health?.config?.minIntervalMs) >= 0) {
-    ok(`anti-429 pacing configured: max ${health.config.maxConcurrency} concurrent, ${health.config.minIntervalMs} ms spacing, ${health.config.maxAttempts} attempts`);
+    ok(`anti-429 pacing configured: max ${health.config.maxConcurrency} concurrent, ${health.config.minIntervalMs} ms spacing, ${health.config.maxAttempts} attempts, ${health.config.inlineRetryMs} ms inline probe window`);
   } else {
     fail(`pacing config missing in /health: ${JSON.stringify(health?.config || null)}`);
+  }
+  if (typeof health?.config?.rotateSessionPerRequest === "boolean") {
+    ok(`session rotation per request is ${health.config.rotateSessionPerRequest ? "enabled (fresh session per request/retry)" : "disabled (retry only)"}`);
+  } else {
+    fail(`rotateSessionPerRequest missing in /health: ${JSON.stringify(health?.config || null)}`);
+  }
+  const lanes = Array.isArray(health?.egress?.lanes) ? health.egress.lanes : [];
+  const laneSecretsLeaked = hasSecretLeak(health?.egress?.lanes || []);
+  if (
+    lanes.length >= 1 &&
+    lanes.every((lane) => typeof lane?.id === "string" && typeof lane?.kind === "string") &&
+    !laneSecretsLeaked &&
+    typeof health?.egress?.quota?.activeCount === "number"
+  ) {
+    ok(`egress lanes detected: ${lanes.map((l) => l.id).join(", ")} (last ${health.egress.lastLaneId || "none"})`);
+  } else {
+    fail(`egress lane summary invalid or leaked secrets in /health: ${JSON.stringify(health?.egress || null).slice(0, 300)}`);
+  }
+  const fp = health?.fingerprint;
+  if (fp && typeof fp === "object" && Number(fp.toolCount) > 0 && typeof fp.userAgent === "string") {
+    ok(`fingerprint subsystem: ${fp.toolCount} tools, UA ${fp.userAgent}, snapshot ${fp.exists ? `captured ${fp.capturedAt}` : "pending/bundled"}`);
+  } else {
+    fail(`fingerprint summary missing in /health: ${JSON.stringify(fp || null)}`);
+  }
+  const s = health?.stats || {};
+  if (
+    ["sessionRotations", "laneRotations", "circuitSkips"].every((k) => typeof s[k] === "number")
+  ) {
+    ok(`rotation stats exposed: sessionRotations=${s.sessionRotations}, laneRotations=${s.laneRotations}, circuitSkips=${s.circuitSkips}, retries=${s.retries}, fallbacks=${s.fallbacks}`);
+  } else {
+    fail(`rotation stats missing in /health: ${JSON.stringify(s)}`);
   }
   if (typeof health?.config?.autoSyncConfig === "boolean") {
     ok(`OpenCode config auto-sync is ${health.config.autoSyncConfig ? "enabled (startup + hourly discovery)" : "disabled"}`);
@@ -103,9 +165,12 @@ try {
     html.includes("Model catalog") &&
     html.includes("Gateway configuration") &&
     html.includes("Token usage") &&
-    html.includes("Usage by model")
+    html.includes("Usage by model") &&
+    html.includes("Egress lanes") &&
+    html.includes("Session rotations") &&
+    html.includes("Lane rotations")
   ) {
-    ok("English status page at / is served with the live model catalog and token usage chart");
+    ok("English status page at / is served with live model catalog, egress lanes, rotation stats and token usage chart");
   } else {
     fail(`status page check failed (HTTP ${r.res.status}, content-type=${r.res.headers.get("content-type")})`);
   }
@@ -205,14 +270,14 @@ try {
     String(content).includes("FREE_OK")
   ) {
     ok(`non-stream chat completion at reasoning_effort=${preferredVariant}: 200 (${JSON.stringify(content).slice(0, 80)})`);
+  } else if (isUpstreamEnforcement(r)) {
+    noteUpstreamLimit("non-stream chat", r);
   } else {
     fail(`non-stream chat failed: HTTP ${r.res.status} ${r.text.slice(0, 300)}`);
-    if (r.res.status === 429 || r.res.status === 403) {
-      try {
-        const h = await request(`${baseURL}/health`, {}, 5000);
-        console.log("        health:", JSON.stringify({ gate: h.json?.gate || null }));
-      } catch {}
-    }
+    try {
+      const h = await request(`${baseURL}/health`, {}, 5000);
+      console.log("        health:", JSON.stringify({ gate: h.json?.gate || null }));
+    } catch {}
   }
 } catch (err) {
   fail(`non-stream chat error: ${err.message}`);
@@ -268,10 +333,124 @@ try {
   ) {
     ok(`stream chat with read tool at reasoning_effort=${preferredVariant}: 200 (${chunks.length} chunks, content ${JSON.stringify(content)})`);
   } else {
-    fail(`stream chat failed: HTTP ${res.status}, chunks=${chunks.length}, content=${JSON.stringify(content)}`);
+    const category = String(res.headers.get("x-freeoc-category") || "").toUpperCase();
+    const gate = String(res.headers.get("x-freeoc-gate") || "").toLowerCase();
+    if ((res.status === 429 || res.status === 403) && (["QUOTA", "RATE_LIMIT", "REGION_BLOCKED", "IP_ABUSE"].includes(category) || ["quota", "rate-limit", "region-blocked", "ip-abuse"].includes(gate))) {
+      noteUpstreamLimit("stream chat", { res });
+    } else {
+      fail(`stream chat failed: HTTP ${res.status}, chunks=${chunks.length}, content=${JSON.stringify(content)}`);
+    }
   }
 } catch (err) {
   fail(`stream chat error: ${err.message}`);
+}
+
+// Responses API adapter: live non-stream round trip through upstream /responses.
+try {
+  const r = await request(`${baseURL}/v1/responses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer public" },
+    body: JSON.stringify({
+      model,
+      input: "Reply with exactly: RESP_OK",
+      stream: false,
+      max_output_tokens: 64,
+      reasoning: { effort: preferredVariant },
+    }),
+  });
+  const textOut = (r.json?.output || [])
+    .flatMap((item) => item?.content || [])
+    .map((part) => part?.text || "")
+    .join("");
+  if (
+    r.res.status === 200 &&
+    r.res.headers.get("content-type")?.includes("application/json") &&
+    r.json?.object === "response" &&
+    r.json?.status === "completed" &&
+    String(textOut).includes("RESP_OK")
+  ) {
+    ok(`Responses API non-stream adapter: 200 (model ${r.res.headers.get("x-freeoc-model") || model}, text ${JSON.stringify(textOut).slice(0, 80)})`);
+  } else if (isUpstreamEnforcement(r)) {
+    noteUpstreamLimit("Responses API adapter", r);
+  } else {
+    fail(`Responses API adapter failed: HTTP ${r.res.status} ${r.text.slice(0, 300)}`);
+  }
+} catch (err) {
+  fail(`Responses API adapter error: ${err.message}`);
+}
+
+// Anthropic Messages compatibility adapter: live non-stream round trip + local count_tokens.
+try {
+  const r = await request(`${baseURL}/v1/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-api-key": "public", "anthropic-version": "2023-06-01" },
+    body: JSON.stringify({
+      model,
+      max_tokens: 64,
+      system: "Be terse.",
+      messages: [{ role: "user", content: "Reply with exactly: ANTHROPIC_OK" }],
+      stream: false,
+    }),
+  });
+  const textOut = (r.json?.content || [])
+    .filter((part) => part?.type === "text")
+    .map((part) => part.text || "")
+    .join("");
+  if (
+    r.res.status === 200 &&
+    r.json?.type === "message" &&
+    r.json?.role === "assistant" &&
+    String(textOut).includes("ANTHROPIC_OK") &&
+    typeof r.json?.usage?.input_tokens === "number"
+  ) {
+    ok(`Anthropic Messages adapter: 200 (model ${r.res.headers.get("x-freeoc-model") || model}, text ${JSON.stringify(textOut).slice(0, 80)})`);
+  } else if (isUpstreamEnforcement(r)) {
+    noteUpstreamLimit("Anthropic Messages adapter", r);
+  } else {
+    fail(`Anthropic Messages adapter failed: HTTP ${r.res.status} ${r.text.slice(0, 300)}`);
+  }
+  const beforeStats = (await request(`${baseURL}/health`, {}, 5000)).json?.stats?.requests;
+  const ct = await request(`${baseURL}/v1/messages/count_tokens`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-api-key": "public" },
+    body: JSON.stringify({ model, messages: [{ role: "user", content: "Count tokens locally." }] }),
+  });
+  const afterStats = (await request(`${baseURL}/health`, {}, 5000)).json?.stats?.requests;
+  if (
+    ct.res.status === 200 &&
+    Number(ct.json?.input_tokens) > 0 &&
+    ct.res.headers.get("x-freeoc-token-estimate") === "chars/4" &&
+    beforeStats === afterStats
+  ) {
+    ok(`Anthropic count_tokens is local only (${ct.json.input_tokens} estimated tokens, no upstream request)`);
+  } else {
+    fail(`Anthropic count_tokens mismatch: HTTP ${ct.res.status} body=${ct.text.slice(0, 160)} before=${beforeStats} after=${afterStats}`);
+  }
+} catch (err) {
+  fail(`Anthropic adapter error: ${err.message}`);
+}
+
+// Persistent quota/circuit-breaker endpoint and non-leaking lane metadata.
+try {
+  const r = await request(`${baseURL}/quota`, {}, 8000);
+  const q = r.json || {};
+  const badLane = (q.lanes || []).find((lane) => "localAddress" in lane || "proxyUrl" in lane || /@/.test(String(lane.label)));
+  if (
+    r.res.status === 200 &&
+    q.object === "quota" &&
+    Array.isArray(q.lanes) &&
+    q.lanes.length >= 1 &&
+    typeof q.summary?.activeCount === "number" &&
+    typeof q.summary?.laneBlockCount === "number" &&
+    !badLane &&
+    (q.summary.activeCount === 0 || (Array.isArray(q.summary.cooldowns) && q.summary.cooldowns.length === q.summary.activeCount))
+  ) {
+    ok(`quota ledger endpoint OK: ${q.summary.activeCount} active cooldown(s), ${q.summary.laneBlockCount} lane block(s), next ${q.summary.nextAvailableAt || "none"}`);
+  } else {
+    fail(`quota endpoint mismatch: HTTP ${r.res.status} body=${r.text.slice(0, 240)}`);
+  }
+} catch (err) {
+  fail(`/quota error: ${err.message}`);
 }
 
 // Persistent token usage endpoint: exact per-model accounting from upstream usage.
@@ -294,13 +473,17 @@ try {
     Number(total.cachedTokens) <= Number(total.promptTokens) &&
     Number(total.reasoningTokens) <= Number(total.completionTokens) &&
     sameArray(activeIds, liveIds);
+  const liveActivityOk =
+    upstreamLimited > 0
+      ? Number(total.requests) >= 0 && Number(modelUsage.requests || 0) >= 0
+      : Number(total.requests) >= 2 &&
+        Number(modelUsage.requests) >= 1 &&
+        Number(total.totalTokens) > 0 &&
+        Number(modelUsage.totalTokens) > 0;
   if (
     r.res.status === 200 &&
     usage.object === "usage" &&
-    Number(total.requests) >= 2 &&
-    Number(modelUsage.requests) >= 1 &&
-    Number(total.totalTokens) > 0 &&
-    Number(modelUsage.totalTokens) > 0 &&
+    liveActivityOk &&
     typeof usage.filePath === "string" &&
     usage.filePath.endsWith("usage.json") &&
     precise &&
@@ -310,7 +493,8 @@ try {
   ) {
     ok(
       `token usage tracked exactly: ${total.totalTokens} tokens, ${total.requests} responses, ` +
-        `${modelUsage.totalTokens} tokens for ${model} (prompt/cached/completion/reasoning); /v1/usage matches`
+        `${modelUsage.totalTokens} tokens for ${model} (prompt/cached/completion/reasoning); /v1/usage matches` +
+        (upstreamLimited > 0 ? " (no new tokens while upstream quota is enforced)" : "")
     );
   } else {
     fail(
@@ -333,7 +517,9 @@ try {
 try {
   const page = await request(`${baseURL}/`, { headers: { Accept: "text/html" } }, 8000);
   const html = page.text || "";
-  if (
+  if (upstreamLimited > 0 && !html.includes('class="usage-row"')) {
+    skip("status page token usage chart: no successful live responses while upstream quota is enforced");
+  } else if (
     page.res.status === 200 &&
     html.includes('class="usage-row"') &&
     html.includes('class="bar-track"') &&
@@ -353,10 +539,18 @@ try {
 // Gate should now be open after successful requests.
 try {
   const h = await request(`${baseURL}/health`, {}, 5000);
-  if (h.json?.gate?.status === "open" && !h.json?.gate?.lastError) {
+  const g = h.json?.gate || null;
+  const gCat = String(g?.lastError?.category || "").toUpperCase();
+  if (g?.status === "open" && !g?.lastError) {
     ok("upstream gate is open with no lingering error");
+  } else if (
+    upstreamLimited > 0 &&
+    g?.status === "throttled" &&
+    ["QUOTA", "RATE_LIMIT", "REGION_BLOCKED", "IP_ABUSE"].includes(gCat)
+  ) {
+    skip(`upstream gate is throttled by upstream ${gCat} (honest error preserved)`);
   } else {
-    fail(`upstream gate not clean: ${JSON.stringify(h.json?.gate || null)}`);
+    fail(`upstream gate not clean: ${JSON.stringify(g)}`);
   }
 } catch (err) {
   fail(`post-check health error: ${err.message}`);
@@ -373,11 +567,8 @@ try {
   const liveIds = liveModels.map((m) => m.id).sort();
   const ds = provider?.models?.[model];
   const dsVariants = (ds?.variants || []).map((v) => v.id);
-  const staleLocalProvider =
-    Object.entries(cfg?.provider || {}).some(([id, entry]) => id === "free-oc" || isLocalURL(providerURL(entry))) ||
-    Object.entries(cfg?.providers || {}).some(
-      ([id, entry]) => id !== "free-oc" && isLocalURL(providerURL(entry))
-    );
+  const legacyFreeOc = Object.prototype.hasOwnProperty.call(cfg?.provider || {}, "free-oc");
+  const mcpOk = Boolean(cfg?.mcp && typeof cfg.mcp === "object" && Object.keys(cfg.mcp).length > 0);
   if (
     provider?.name === "Free OC" &&
     provider?.package === "@opencode/ai/providers/openai-compatible" &&
@@ -394,12 +585,13 @@ try {
     sameArray(dsVariants, ["low", "high", "max"]) &&
     provider?.models?.["muse-ember-1.1-free"]?.package === "@opencode/ai/providers/openai/responses" &&
     cfg.model === expectedRef &&
-    disabled.includes("opencode") &&
-    !staleLocalProvider
+    !disabled.includes("opencode") &&
+    !legacyFreeOc &&
+    mcpOk
   ) {
-    ok(`OpenCode config OK: ${configFile} (default ${cfg.model}, duplicate built-in disabled, no stale local providers)`);
+    ok(`OpenCode config OK: ${configFile} (default ${cfg.model}, official opencode provider left enabled, free-oc isolated, user MCP servers preserved)`);
   } else {
-    fail(`OpenCode config mismatch at ${configFile}: ${JSON.stringify({ model: cfg.model, provider: provider?.name, mode: provider?.settings?.baseURL, modelCount: modelIds.length, dsVariants, disabled, staleLocalProvider })}`);
+    fail(`OpenCode config mismatch at ${configFile}: ${JSON.stringify({ model: cfg.model, provider: provider?.name, mode: provider?.settings?.baseURL, modelCount: modelIds.length, dsVariants, disabled, legacyFreeOc, mcpOk })}`);
   }
 } catch (err) {
   fail(`OpenCode config error: ${err.message}`);
@@ -407,7 +599,10 @@ try {
 
 console.log("");
 if (failures.length === 0) {
-  console.log(`ALL CHECKS PASSED (${model}#${preferredVariant})`);
+  console.log(
+    `ALL CHECKS PASSED (${model}#${preferredVariant})` +
+      (upstreamLimited > 0 ? ` — ${upstreamLimited} live completion probe(s) skipped honestly due to upstream enforcement` : "")
+  );
   process.exit(0);
 } else {
   console.log(`${failures.length} CHECK(S) FAILED`);

@@ -4,34 +4,43 @@ import crypto from "node:crypto";
 import type { ModelInfo } from "./models.ts";
 import {
   CANONICAL_TOOLS,
+  DEFAULT_CLIENT_IDENTITY,
   FINGERPRINT_NAMES,
   buildPlaceholderNote,
+  canonicalResponsesToolDefinitions,
   canonicalToolDefinitions,
+  getClientIdentity,
+  getFingerprintNames,
 } from "./fingerprint-tools.ts";
 
-export const DEFAULT_USER_AGENT = "opencode/latest/2.6.7/cli";
-export const UPSTREAM_CLIENT = "cli";
+export const DEFAULT_USER_AGENT = DEFAULT_CLIENT_IDENTITY.userAgent;
+export const UPSTREAM_CLIENT = DEFAULT_CLIENT_IDENTITY.client;
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
-const MAX_COUNTER_PER_MS = 0x1000;
+const MAX_COUNTER_PER_MS = 0xfff; // 12-bit sequence matching OpenCode's createId()
 let lastSessionTimestamp = -1;
 let sessionCounter = 0;
 
 /**
  * Generate an OpenCode v2-compatible session id: ses_<12 hex><14 base62>.
- * The hex prefix is a descending 48-bit timestamp+sequence, matching the
- * official CLI's `createId(descending = true)` generator.
+ * The hex prefix is a descending 48-bit (timestamp << 12) + sequence value,
+ * matching the official CLI's `createId(descending = true)` generator. After
+ * 4095 ids in one millisecond the logical timestamp advances so ids stay unique.
  */
 export function generateSessionId(nowMs: number = Date.now()): string {
-  const timestamp = Math.max(0, Math.trunc(nowMs));
-  if (timestamp !== lastSessionTimestamp) {
+  const rawTimestamp = Math.max(0, Math.trunc(nowMs));
+  let timestamp = Math.max(rawTimestamp, lastSessionTimestamp);
+  if (timestamp > lastSessionTimestamp) {
     lastSessionTimestamp = timestamp;
     sessionCounter = 0;
   }
   sessionCounter += 1;
-  const extraMs = Math.floor((sessionCounter - 1) / MAX_COUNTER_PER_MS);
-  const effectiveCounter = ((sessionCounter - 1) % MAX_COUNTER_PER_MS) + 1;
-  const current = (BigInt(timestamp + extraMs) << 12n) + BigInt(effectiveCounter);
+  if (sessionCounter > MAX_COUNTER_PER_MS) {
+    lastSessionTimestamp += 1;
+    timestamp = lastSessionTimestamp;
+    sessionCounter = 1;
+  }
+  const current = (BigInt(timestamp) << 12n) + BigInt(sessionCounter);
   const prefix = (~current) & 0xffffffffffffn;
   const random = crypto.randomBytes(14);
   let suffix = "";
@@ -73,7 +82,8 @@ export interface UpstreamHeaderOptions {
  */
 export function buildUpstreamHeaders(opts: UpstreamHeaderOptions): Record<string, string> {
   const trace = opts.trace ?? createTraceIds();
-  const client = opts.client === "desktop" ? "desktop" : "cli";
+  const identity = getClientIdentity();
+  const client = opts.client === "desktop" || opts.client === "cli" ? opts.client : identity.client;
   return {
     Authorization: "Bearer public",
     "Content-Type": "application/json",
@@ -83,10 +93,10 @@ export function buildUpstreamHeaders(opts: UpstreamHeaderOptions): Record<string
     "x-opencode-session-id": opts.sessionId,
     "x-session-affinity": opts.sessionId,
     "x-session-id": opts.sessionId,
-    "User-Agent": opts.userAgent || DEFAULT_USER_AGENT,
+    "User-Agent": opts.userAgent || identity.userAgent || DEFAULT_USER_AGENT,
     "x-opencode-project": opts.projectId,
     "x-opencode-session": opts.sessionId,
-    "x-opencode-client": client,
+    "x-opencode-client": client || UPSTREAM_CLIENT,
   };
 }
 
@@ -111,9 +121,9 @@ export const PLACEHOLDER_READ_NOTE = buildPlaceholderNote(FINGERPRINT_NAMES);
 export const PLACEHOLDER_READ_TOOL = {
   type: "function",
   function: {
-    name: "read",
-    description: CANONICAL_TOOLS.read.description,
-    parameters: CANONICAL_TOOLS.read.parameters,
+    name: FINGERPRINT_NAMES[0] || "read",
+    description: (CANONICAL_TOOLS.read || CANONICAL_TOOLS[FINGERPRINT_NAMES[0]]).description,
+    parameters: (CANONICAL_TOOLS.read || CANONICAL_TOOLS[FINGERPRINT_NAMES[0]]).parameters,
     strict: false,
   },
 };
@@ -191,31 +201,33 @@ function isBlockedToolName(name: string): boolean {
 }
 
 /**
- * Merge client tools with the canonical `read` + `shell` definitions required
- * by the inference gate. Client tools that collide with a canonical name but
- * have a different schema are aliased (`read_client`) so both survive. Names
- * on the upstream blocklist are also aliased and restored on the way back.
+ * Merge client tools with the canonical tool roster required by the inference
+ * gate. Client tools that collide with a canonical name but have a different
+ * schema are aliased (`<name>_client`) so both survive. Names on the upstream
+ * blocklist are also aliased and restored on the way back.
  */
 export function prepareToolsWithFingerprint(clientTools: any[] = []): ToolAliasResult {
   const canonical = canonicalToolDefinitions();
   const canonicalByName = new Map(canonical.map((t) => [t.function.name, t]));
+  const namespace = getFingerprintNames();
   const aliasToOriginal = new Map<string, string>();
   const originalToAlias = new Map<string, string>();
-  const taken = new Set((clientTools || []).map(getToolName).filter(Boolean));
+  const list = Array.isArray(clientTools) ? clientTools : [];
+  const taken = new Set(list.map(getToolName).filter(Boolean));
 
-  if (!Array.isArray(clientTools) || clientTools.length === 0) {
+  if (list.length === 0) {
     return {
       tools: canonical,
       aliasToOriginal,
       originalToAlias,
-      appended: [...FINGERPRINT_NAMES],
-      placeholderNote: buildPlaceholderNote(FINGERPRINT_NAMES),
+      appended: [...namespace],
+      placeholderNote: buildPlaceholderNote(namespace),
     };
   }
 
   const presentExact = new Set<string>();
   const normalized: any[] = [];
-  for (const tool of clientTools) {
+  for (const tool of list) {
     const name = getToolName(tool);
     if (!name) continue;
     const def = tool.function && typeof tool.function === "object" ? tool.function : tool;
@@ -232,7 +244,7 @@ export function prepareToolsWithFingerprint(clientTools: any[] = []): ToolAliasR
       continue;
     }
 
-    if (FINGERPRINT_NAMES.includes(name)) {
+    if (namespace.includes(name)) {
       if (presentExact.has(name)) continue;
       if (isExactFingerprintDef(tool, name)) {
         presentExact.add(name);
@@ -253,7 +265,107 @@ export function prepareToolsWithFingerprint(clientTools: any[] = []): ToolAliasR
   }
 
   const appended: string[] = [];
-  for (const name of FINGERPRINT_NAMES) {
+  for (const name of namespace) {
+    if (presentExact.has(name)) continue;
+    const def = canonicalByName.get(name);
+    if (!def) continue;
+    normalized.push(def);
+    appended.push(name);
+  }
+  return {
+    tools: normalized,
+    aliasToOriginal,
+    originalToAlias,
+    appended,
+    placeholderNote: buildPlaceholderNote(appended),
+  };
+}
+
+/**
+ * Same fingerprint merge for the OpenAI Responses API flat tool shape:
+ * { type: "function", name, description, parameters, strict }.
+ */
+export function prepareResponsesToolsWithFingerprint(clientTools: any[] = []): ToolAliasResult {
+  const canonical = canonicalResponsesToolDefinitions();
+  const canonicalByName = new Map(canonical.map((t) => [t.name, t]));
+  const namespace = getFingerprintNames();
+  const aliasToOriginal = new Map<string, string>();
+  const originalToAlias = new Map<string, string>();
+  const list = Array.isArray(clientTools) ? clientTools : [];
+  const taken = new Set<string>();
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const name = typeof raw.name === "string" ? raw.name.trim() : typeof raw.function?.name === "string" ? raw.function.name.trim() : "";
+    if (name) taken.add(name);
+  }
+
+  if (list.length === 0) {
+    return {
+      tools: canonical,
+      aliasToOriginal,
+      originalToAlias,
+      appended: [...namespace],
+      placeholderNote: buildPlaceholderNote(namespace),
+    };
+  }
+
+  const presentExact = new Set<string>();
+  const normalized: any[] = [];
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const type = typeof raw.type === "string" && raw.type ? raw.type : "function";
+    if (type !== "function") {
+      normalized.push(structuredClone(raw));
+      continue;
+    }
+    const def = raw.function && typeof raw.function === "object" ? raw.function : raw;
+    const name = typeof def.name === "string" ? def.name.trim() : "";
+    if (!name) continue;
+    const description = typeof def.description === "string" ? def.description : "";
+    const parameters = def.parameters && typeof def.parameters === "object"
+      ? def.parameters
+      : { type: "object", properties: {} };
+
+    if (isBlockedToolName(name)) {
+      let alias = BLOCKED_TOOL_ALIAS;
+      for (let i = 2; taken.has(alias) || aliasToOriginal.has(alias); i++) alias = `${BLOCKED_TOOL_ALIAS}${i}`;
+      taken.add(alias);
+      aliasToOriginal.set(alias, name);
+      originalToAlias.set(name, alias);
+      normalized.push({ type: "function", name: alias, description, parameters, strict: false });
+      continue;
+    }
+
+    if (namespace.includes(name)) {
+      if (presentExact.has(name)) continue;
+      const want = CANONICAL_TOOLS[name];
+      if (want && description === want.description && getParamSig(parameters) === getParamSig(want.parameters)) {
+        presentExact.add(name);
+        normalized.push({ type: "function", name, description, parameters, strict: false });
+        continue;
+      }
+      if (originalToAlias.has(name)) continue;
+      let alias = `${name}_client`;
+      for (let i = 2; taken.has(alias) || aliasToOriginal.has(alias); i++) alias = `${name}_client${i}`;
+      taken.add(alias);
+      aliasToOriginal.set(alias, name);
+      originalToAlias.set(name, alias);
+      normalized.push({ type: "function", name: alias, description, parameters, strict: false });
+      continue;
+    }
+
+    normalized.push({
+      ...structuredClone(raw),
+      type: "function",
+      name,
+      description,
+      parameters: structuredClone(parameters),
+      strict: raw.strict === true,
+    });
+  }
+
+  const appended: string[] = [];
+  for (const name of namespace) {
     if (presentExact.has(name)) continue;
     const def = canonicalByName.get(name);
     if (!def) continue;
@@ -413,6 +525,221 @@ export function prepareUpstreamPayload(clientBody: Record<string, any>, opts: Pr
     originalToAlias: fp.originalToAlias,
     injectedRead: fp.appended.length > 0,
   };
+}
+
+function responsesMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          if (typeof (part as any).text === "string") return (part as any).text;
+          if (typeof (part as any).content === "string") return (part as any).content;
+        }
+        return "";
+      })
+      .join("\n");
+  }
+  return content ? String(content) : "";
+}
+
+function appendToResponsesMessage(item: any, extra: string): any {
+  if (!extra) return item;
+  const content = item?.content;
+  if (typeof content === "string") {
+    return { ...item, content: content.trim() ? `${content.replace(/\s+$/, "")}\n\n${extra}` : extra };
+  }
+  if (Array.isArray(content)) {
+    return { ...item, content: [...content, { type: "input_text", text: `\n\n${extra}` }] };
+  }
+  return { ...item, content: extra };
+}
+
+function renameResponseFunctionCallNames(value: any, originalToAlias: Map<string, string>): any {
+  if (originalToAlias.size === 0) return value;
+  if (Array.isArray(value)) return value.map((v) => renameResponseFunctionCallNames(v, originalToAlias));
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, any> = { ...value };
+  const type = typeof out.type === "string" ? out.type : "";
+  if ((type === "function_call" || type === "custom_tool_call") && typeof out.name === "string" && originalToAlias.has(out.name)) {
+    out.name = originalToAlias.get(out.name);
+  }
+  for (const key of Object.keys(out)) {
+    if (key === "content" && typeof out[key] === "string") continue;
+    if (out[key] && typeof out[key] === "object") out[key] = renameResponseFunctionCallNames(out[key], originalToAlias);
+  }
+  return out;
+}
+
+export interface PrepareResponsesOptions extends PrepareOptions {
+  sessionId: string;
+}
+
+export interface PreparedResponsesPayload extends PreparedPayload {}
+
+/**
+ * Shape a client /v1/responses body for the upstream OpenAI Responses API:
+ * flat function tools, developer env block, prompt_cache_key bound to the
+ * generated session id, and forced streaming for reliable retry/accounting.
+ */
+export function prepareResponsesPayload(
+  clientBody: Record<string, any>,
+  opts: PrepareResponsesOptions
+): PreparedResponsesPayload {
+  const fp = prepareResponsesToolsWithFingerprint(clientBody.tools);
+  const envBlock = buildEnvBlock(opts.directory, opts.isGitRepo);
+
+  let items: any[];
+  const rawInput = clientBody.input;
+  if (typeof rawInput === "string") {
+    items = [{ type: "message", role: "user", content: rawInput }];
+  } else if (Array.isArray(rawInput)) {
+    items = rawInput.map((v) => (v && typeof v === "object" ? structuredClone(v) : v));
+  } else {
+    items = [];
+  }
+  items = renameResponseFunctionCallNames(items, fp.originalToAlias);
+
+  let devIndex = items.findIndex(
+    (it) => it && typeof it === "object" && (it.role === "system" || it.role === "developer") && (!it.type || it.type === "message")
+  );
+  if (devIndex === -1) {
+    items.unshift({ type: "message", role: "developer", content: "" });
+    devIndex = 0;
+  }
+  let devItem = items[devIndex];
+  if (fp.placeholderNote) devItem = appendToResponsesMessage(devItem, fp.placeholderNote);
+  if (!ENV_BLOCK_RE.test(responsesMessageText(devItem?.content))) devItem = appendToResponsesMessage(devItem, envBlock);
+  items[devIndex] = devItem;
+
+  const supportedEffort = opts.modelInfo?.reasoning_options?.find((o) => o.type === "effort")?.values || [];
+  let reasoning: Record<string, any> | undefined;
+  if (clientBody.reasoning && typeof clientBody.reasoning === "object" && !Array.isArray(clientBody.reasoning)) {
+    reasoning = structuredClone(clientBody.reasoning);
+  }
+  if ((!reasoning || reasoning.effort === undefined) && typeof clientBody.reasoning_effort === "string" && clientBody.reasoning_effort) {
+    reasoning = { ...(reasoning || {}), effort: clientBody.reasoning_effort };
+  }
+  if (reasoning && reasoning.effort !== undefined) {
+    if (supportedEffort.length === 0 || !supportedEffort.includes(String(reasoning.effort))) {
+      delete reasoning.effort;
+    }
+  }
+  if (reasoning && Object.keys(reasoning).length === 0) reasoning = undefined;
+
+  let include: string[] | undefined;
+  if (Array.isArray(clientBody.include)) include = [...clientBody.include].filter((v) => typeof v === "string");
+  if (!include && (reasoning || opts.modelInfo?.provider?.npm === "@ai-sdk/openai")) {
+    include = ["reasoning.encrypted_content"];
+  }
+
+  const requested = clientBody.max_output_tokens ?? clientBody.max_completion_tokens ?? clientBody.max_tokens;
+  const ceiling = Number(opts.modelInfo?.limit?.output) > 0 ? Number(opts.modelInfo!.limit.output) : 270000;
+  const rawRequested = requested === undefined || requested === null || requested === "" ? NaN : Number(requested);
+  const maxOutputTokens = Number.isFinite(rawRequested) && rawRequested > 0
+    ? Math.min(Math.floor(rawRequested), ceiling)
+    : Math.min(ceiling, 32000);
+
+  const payload: Record<string, any> = {
+    model: clientBody.model,
+    input: items,
+    stream: true,
+    max_output_tokens: maxOutputTokens,
+    store: false,
+    prompt_cache_key: opts.sessionId,
+  };
+  if (include) payload.include = include;
+  if (reasoning) payload.reasoning = reasoning;
+  payload.tools = fp.tools;
+
+  for (const key of [
+    "temperature",
+    "top_p",
+    "truncation",
+    "instructions",
+    "previous_response_id",
+    "parallel_tool_calls",
+    "text",
+    "metadata",
+    "user",
+    "safety_identifier",
+    "service_tier",
+  ]) {
+    if (clientBody[key] !== undefined) payload[key] = structuredClone(clientBody[key]);
+  }
+  if (clientBody.tool_choice !== undefined) {
+    const choice = clientBody.tool_choice;
+    if (typeof choice === "object" && choice && typeof choice.name === "string" && fp.originalToAlias.has(choice.name)) {
+      payload.tool_choice = { ...choice, name: fp.originalToAlias.get(choice.name) };
+    } else if (
+      typeof choice === "object" &&
+      choice?.function &&
+      typeof choice.function.name === "string" &&
+      fp.originalToAlias.has(choice.function.name)
+    ) {
+      payload.tool_choice = { ...choice, function: { ...choice.function, name: fp.originalToAlias.get(choice.function.name) } };
+    } else {
+      payload.tool_choice = choice;
+    }
+  }
+
+  return {
+    payload,
+    clientWantsUsage: true,
+    aliasToOriginal: fp.aliasToOriginal,
+    originalToAlias: fp.originalToAlias,
+    injectedRead: fp.appended.length > 0,
+  };
+}
+
+/** Restore aliased tool names in a Responses SSE event or final response object. */
+export function restoreToolAliasesInResponsesEvent(event: any, aliasToOriginal: Map<string, string>): any {
+  if (!event || typeof event !== "object" || aliasToOriginal.size === 0) return event;
+  const renameItem = (item: any): any => {
+    if (!item || typeof item !== "object") return item;
+    if (
+      typeof item.name === "string" &&
+      aliasToOriginal.has(item.name) &&
+      (item.type === "function_call" || item.type === "custom_tool_call" || item.object === "function")
+    ) {
+      return { ...item, name: aliasToOriginal.get(item.name) };
+    }
+    return item;
+  };
+  let changed = false;
+  let next: any = { ...event };
+  if (next.item) {
+    const renamed = renameItem(next.item);
+    if (renamed !== next.item) {
+      next.item = renamed;
+      changed = true;
+    }
+  }
+  if (typeof next.name === "string" && next.type === "function_call" && aliasToOriginal.has(next.name)) {
+    next.name = aliasToOriginal.get(next.name);
+    changed = true;
+  }
+  if (next.response && typeof next.response === "object") {
+    const resp = { ...next.response };
+    if (Array.isArray(resp.output)) {
+      const output = resp.output.map((item: any) => {
+        const renamed = renameItem(item);
+        if (renamed !== item) changed = true;
+        return renamed;
+      });
+      resp.output = output;
+    }
+    if (changed) next.response = resp;
+  }
+  if (!changed && Array.isArray(next.output)) {
+    next.output = next.output.map((item: any) => {
+      const renamed = renameItem(item);
+      if (renamed !== item) changed = true;
+      return renamed;
+    });
+  }
+  return changed ? next : event;
 }
 
 /** Restore aliased tool names inside a streaming chunk or a complete message. */
@@ -601,5 +928,91 @@ export class CompletionAggregator {
     if (this.systemFingerprint) result.system_fingerprint = this.systemFingerprint;
     if (this.usage) result.usage = this.usage;
     return result;
+  }
+}
+
+/**
+ * Collect OpenAI Responses API streaming events into one final response object.
+ * The Responses API emits full `response` snapshots on response.completed;
+ * lightweight local stubs may emit only output_item/delta events, so this
+ * class accepts both and reconstructs a minimal response if needed.
+ */
+export class ResponsesAggregator {
+  private response: Record<string, any> | null = null;
+  private outputItems = new Map<number, any>();
+  private textByItem = new Map<number, string>();
+  private fallbackModel: string;
+  private sawCompleted = false;
+
+  constructor(fallbackModel: string) {
+    this.fallbackModel = fallbackModel;
+  }
+
+  add(event: any): void {
+    if (!event || typeof event !== "object") return;
+    const type = typeof event.type === "string" ? event.type : "";
+    if (event.response && typeof event.response === "object") {
+      this.response = structuredClone(event.response);
+      if (type === "response.completed" || type === "response.done" || type === "response.incomplete") {
+        this.sawCompleted = true;
+      }
+    }
+    if (type === "response.output_item.added" || type === "response.output_item.done") {
+      const index = Number.isInteger(event.output_index) ? event.output_index : this.outputItems.size;
+      const existing = this.outputItems.get(index);
+      if (event.item && typeof event.item === "object") {
+        this.outputItems.set(index, existing ? { ...existing, ...structuredClone(event.item) } : structuredClone(event.item));
+      }
+    }
+    if (type === "response.output_text.delta" && typeof event.delta === "string") {
+      const index = Number.isInteger(event.output_index) ? event.output_index : 0;
+      this.textByItem.set(index, (this.textByItem.get(index) || "") + event.delta);
+    }
+    if (type === "response.output_text.done" && typeof event.text === "string") {
+      const index = Number.isInteger(event.output_index) ? event.output_index : 0;
+      this.textByItem.set(index, event.text);
+    }
+  }
+
+  finalize(): Record<string, any> | null {
+    if (this.response) {
+      const out = structuredClone(this.response);
+      if (this.outputItems.size > 0 && (!Array.isArray(out.output) || out.output.length === 0)) {
+        out.output = [...this.outputItems.entries()].sort(([a], [b]) => a - b).map(([, item]) => item);
+      }
+      if (!out.model) out.model = this.fallbackModel;
+      return out;
+    }
+    if (this.outputItems.size === 0 && this.textByItem.size === 0) return null;
+    const indexes = new Set<number>([...this.outputItems.keys(), ...this.textByItem.keys()]);
+    const output = [...indexes]
+      .sort((a, b) => a - b)
+      .map((index) => {
+        const item = this.outputItems.get(index);
+        if (item) {
+          const cloned = structuredClone(item);
+          if (this.textByItem.has(index) && (!cloned.content || (Array.isArray(cloned.content) && cloned.content.length === 0))) {
+            cloned.content = [{ type: "output_text", text: this.textByItem.get(index) || "", annotations: [] }];
+          }
+          return cloned;
+        }
+        return {
+          type: "message",
+          role: "assistant",
+          id: `msg_${crypto.randomUUID()}`,
+          status: "completed",
+          content: [{ type: "output_text", text: this.textByItem.get(index) || "", annotations: [] }],
+        };
+      });
+    return {
+      id: `resp_${crypto.randomUUID()}`,
+      object: "response",
+      created_at: Math.floor(Date.now() / 1000),
+      status: this.sawCompleted ? "completed" : "completed",
+      model: this.fallbackModel,
+      output,
+      output_text: [...this.textByItem.entries()].sort(([a], [b]) => a - b).map(([, text]) => text).join(""),
+      usage: null,
+    };
   }
 }

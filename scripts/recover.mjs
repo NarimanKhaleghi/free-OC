@@ -2,11 +2,12 @@
 // Full local recovery for the Free OC gateway:
 //   1. runs offline self-tests (unless --no-selftest)
 //   2. with --reset-usage: stops the gateway, archives usage.json, then
-//      restarts fresh so in-memory counters cannot rewrite the old history
+//      restarts fresh so in-memory counters cannot rewrite the old history.
+//      with --reset-quota: also archives quota.json (local cooldowns only).
 //   3. runs doctor --fix --restart (repairs local service/config/state)
 //   4. runs the live end-to-end verification unless --no-verify
-// This resets local process state only; upstream server-side quota/cooldown
-// cannot be reset from this machine.
+// This resets local process state only; upstream server-side quota, region
+// blocks and IP-abuse enforcement cannot be reset from this machine.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,8 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOME = process.env.HOME || os.homedir();
 const args = new Set(process.argv.slice(2));
 const resetUsage = args.has("--reset-usage");
+const resetQuota = args.has("--reset-quota");
+const resetFingerprint = args.has("--reset-fingerprint");
 const skipVerify = args.has("--no-verify");
 const skipSelftest = args.has("--no-selftest");
 const stateRoot = process.env.XDG_STATE_HOME || path.join(HOME, ".local", "state");
@@ -38,12 +41,12 @@ function runStep(label, script, scriptArgs = []) {
   return typeof proc.status === "number" ? proc.status : 1;
 }
 
-function stopGatewayForUsageArchive() {
+function stopGatewayForStateArchive() {
   const unitExists = spawnSync("systemctl", ["--user", "cat", `${serviceName}.service`], { stdio: "ignore" }).status === 0;
   if (unitExists) {
     const stopped = spawnSync("systemctl", ["--user", "stop", serviceName], { stdio: "inherit" });
     if (stopped.status === 0) {
-      console.log("Stopped free-oc-gateway service before archiving usage history.");
+      console.log("Stopped free-oc-gateway service before archiving local state.");
       return;
     }
   }
@@ -54,24 +57,35 @@ function stopGatewayForUsageArchive() {
   if (pid > 0) {
     try {
       process.kill(pid, "SIGTERM");
-      console.log(`Stopped fallback gateway process ${pid} before archiving usage history.`);
+      console.log(`Stopped fallback gateway process ${pid} before archiving local state.`);
       spawnSync("sleep", ["0.5"]);
     } catch {}
   }
 }
 
-async function archiveUsageIfRequested() {
-  if (!resetUsage) return;
-  const usageFile = path.join(stateDir, "usage.json");
-  if (!fs.existsSync(usageFile)) {
-    console.log("Usage reset requested; no usage file exists yet.");
+async function archiveStateIfRequested() {
+  const files = [];
+  if (resetUsage) files.push("usage.json");
+  if (resetQuota) files.push("quota.json");
+  if (resetFingerprint) files.push("fingerprint.json");
+  if (files.length === 0) return;
+  const existing = files.filter((name) => fs.existsSync(path.join(stateDir, name)));
+  if (existing.length === 0) {
+    console.log(`State reset requested (${files.join(", ")}); no matching files exist yet.`);
     return;
   }
-  stopGatewayForUsageArchive();
+  stopGatewayForStateArchive();
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(".", "");
-  const archived = path.join(stateDir, `usage.${stamp}.bak`);
-  fs.renameSync(usageFile, archived);
-  console.log(`Archived usage history to ${archived}`);
+  for (const name of existing) {
+    const file = path.join(stateDir, name);
+    const base = name.replace(/\.json$/, "");
+    const archived = path.join(stateDir, `${base}.${stamp}.bak`);
+    fs.renameSync(file, archived);
+    console.log(`Archived ${name} to ${archived}`);
+  }
+  if (resetQuota) {
+    console.log("Local cooldown ledger cleared. Upstream server-side limits still apply.");
+  }
 }
 
 console.log("== Free OC recovery ==");
@@ -84,7 +98,7 @@ if (!skipSelftest) {
   }
 }
 
-await archiveUsageIfRequested();
+await archiveStateIfRequested();
 
 const doctorCode = runStep("Doctor + repair + gateway restart", "doctor.mjs", ["--fix", "--restart"]);
 if (doctorCode !== 0) {
@@ -99,10 +113,11 @@ if (!skipVerify) {
   const verifyCode = runStep("Live end-to-end verification", "verify.mjs");
   if (verifyCode !== 0) {
     console.error("\nLocal recovery and doctor passed, but live verification failed.");
-    console.error("If the failure is 429/403 from upstream, this is server-side quota or IP cooldown:");
-    console.error("  - wait a few minutes instead of changing IP first");
-    console.error("  - inspect http://127.0.0.1:20129/ and /health (gate.status)");
-    console.error("  - for softer pacing set FREE_OC_MIN_INTERVAL_MS=400 and FREE_OC_MAX_CONCURRENCY=1");
+    console.error("If the failure is 429/403 from upstream, this is server-side quota, lane cooldown or IP/region enforcement:");
+    console.error("  - inspect http://127.0.0.1:20129/health and /quota (gate.status, egress.quota, lanes)");
+    console.error("  - wait for the reported Retry-After; the local circuit breaker fails fast while lanes cool down");
+    console.error("  - rotate lanes/core IPs are limited to local interfaces; optional upstream proxies: FREE_OC_PROXIES");
+    console.error("  - softer pacing: FREE_OC_MIN_INTERVAL_MS=400 FREE_OC_MAX_CONCURRENCY=1");
     process.exit(1);
   }
 }
@@ -110,3 +125,5 @@ if (!skipVerify) {
 console.log("\nRECOVERY COMPLETE: local sessions/stats were reset; gateway and config are healthy.");
 if (resetUsage) console.log("Token usage history was archived and the restarted gateway starts accounting from zero.");
 else console.log("Token usage history was preserved. Use --reset-usage to archive and reset it.");
+if (resetQuota) console.log("Local quota cooldowns were archived; upstream limits still apply.");
+else console.log("Quota cooldowns were preserved to avoid hammering upstream. Use --reset-quota to clear local cooldowns.");

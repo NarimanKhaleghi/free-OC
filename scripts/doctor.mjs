@@ -193,14 +193,16 @@ async function runConfigure() {
   return { ok: r.code === 0, detail: r.code === 0 ? (r.stdout.split("\n")[0] || "configured") : r.stderr.slice(0, 300) };
 }
 
-function isLocalURL(url) {
-  return typeof url === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
-}
-
-function providerURL(entry) {
-  return entry && typeof entry === "object"
-    ? entry.options?.baseURL || entry.settings?.baseURL || null
-    : null;
+function hasSecretLeak(value) {
+  if (Array.isArray(value)) return value.some(hasSecretLeak);
+  if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      if (key.toLowerCase() === "localaddress" || key.toLowerCase() === "proxyurl") return true;
+      if (hasSecretLeak(item)) return true;
+    }
+    return false;
+  }
+  return typeof value === "string" && /^[a-z][a-z0-9+.-]*:\/\/[^/\s]*@/i.test(value);
 }
 
 async function inspect() {
@@ -232,9 +234,11 @@ async function inspect() {
     /<html[^>]*lang="en"/i.test(panelRes.text) &&
     panelRes.text.includes("Token usage") &&
     panelRes.text.includes("Usage by model") &&
-    panelRes.text.includes("Model catalog")
+    panelRes.text.includes("Model catalog") &&
+    panelRes.text.includes("Egress lanes") &&
+    panelRes.text.includes("Session rotations")
   ) {
-    record("status page", "pass", "English page with model catalog and token usage chart");
+    record("status page", "pass", "English page with model catalog, egress lanes, rotation stats and token usage chart");
   } else {
     record("status page", "fail", `status page mismatch at / (${panelRes.error || `HTTP ${panelRes.status}`})`);
   }
@@ -258,6 +262,46 @@ async function inspect() {
     } else {
       record("config auto-sync", "warn", "disabled via FREE_OC_AUTO_SYNC_CONFIG=0");
     }
+    const lanes = Array.isArray(lastHealth.json?.egress?.lanes) ? lastHealth.json.egress.lanes : [];
+    const leaked = hasSecretLeak(lastHealth.json?.egress?.lanes || []);
+    if (lanes.length > 0 && lanes.every((l) => l?.id && l?.kind) && !leaked) {
+      record("egress lanes", "pass", `${lanes.length} lane(s): ${lanes.map((l) => l.id).join(", ")}${lastHealth.json?.egress?.lastLaneId ? ` (last ${lastHealth.json.egress.lastLaneId})` : ""}`);
+    } else {
+      record("egress lanes", "fail", `invalid or leaking lane summary: ${JSON.stringify(lastHealth.json?.egress?.lanes || null).slice(0, 200)}`);
+    }
+    if (lastHealth.json?.config?.rotateSessionPerRequest === true) {
+      record("session rotation", "pass", "fresh upstream session per request and per retry");
+    } else {
+      record("session rotation", "warn", "per-request rotation disabled (fresh session only on retry)");
+    }
+    const quota = lastHealth.json?.egress?.quota;
+    if (quota && typeof quota.activeCount === "number") {
+      if (quota.activeCount === 0 && quota.laneBlockCount === 0) {
+        record("quota ledger", "pass", "no active model/lane cooldowns");
+      } else {
+        record("quota ledger", "warn", `${quota.activeCount} active cooldown(s), ${quota.laneBlockCount} lane block(s), next available ${quota.nextAvailableAt || "unknown"}; upstream limits cannot be reset locally`);
+      }
+    } else {
+      record("quota ledger", "fail", "quota summary missing from /health");
+    }
+    const fp = lastHealth.json?.fingerprint;
+    if (fp && typeof fp === "object" && Number(fp.toolCount) > 0) {
+      record("fingerprint", "pass", `${fp.toolCount} tools, UA ${fp.userAgent}, snapshot ${fp.exists ? `captured at ${fp.capturedAt}` : "bundled/pending capture"}`);
+    } else {
+      record("fingerprint", "fail", "fingerprint summary missing from /health");
+    }
+  }
+
+  const quotaRes = await fetchJson(`${baseURL}/quota`, 5000);
+  if (
+    quotaRes.ok &&
+    quotaRes.json?.object === "quota" &&
+    Array.isArray(quotaRes.json?.lanes) &&
+    typeof quotaRes.json?.summary?.activeCount === "number"
+  ) {
+    record("quota endpoint", "pass", `${quotaRes.json.summary.activeCount} active cooldown(s), ${quotaRes.json.summary.laneBlockCount} lane block(s)`);
+  } else {
+    record("quota endpoint", "fail", `/quota unavailable or invalid (${quotaRes.error || `HTTP ${quotaRes.status}`})`);
   }
 
   // OpenCode config checks.
@@ -271,14 +315,15 @@ async function inspect() {
     const provider = cfg?.providers?.[providerId];
     const cfgIds = Object.keys(provider?.models || {});
     const disabled = Array.isArray(cfg?.disabled_providers) ? cfg.disabled_providers : [];
-    const singularLegacyLocal = Object.entries(cfg?.provider || {}).filter(
-      ([id, entry]) => id === providerId || isLocalURL(providerURL(entry))
-    );
-    const otherLocalProviders = Object.entries(cfg?.providers || {}).filter(
-      ([id, entry]) => id !== providerId && isLocalURL(providerURL(entry))
-    );
-    const localProviderCount = singularLegacyLocal.length + otherLocalProviders.length;
+    const legacySingularFreeOc = Boolean(cfg?.provider && Object.prototype.hasOwnProperty.call(cfg.provider, providerId));
     const modelRef = typeof cfg?.model === "string" ? cfg.model : "";
+    const mcpServers =
+      cfg?.mcp && typeof cfg.mcp === "object" && cfg.mcp.servers && typeof cfg.mcp.servers === "object"
+        ? Object.keys(cfg.mcp.servers).length
+        : cfg?.mcp && typeof cfg.mcp === "object"
+          ? Object.keys(cfg.mcp).length
+          : 0;
+    const mcpCount = mcpServers;
     const modelOk =
       provider?.name === "Free OC" &&
       provider?.settings?.baseURL === `${baseURL}/v1` &&
@@ -286,13 +331,15 @@ async function inspect() {
       (liveIds.length === 0 || JSON.stringify([...cfgIds].sort()) === JSON.stringify([...liveIds].sort())) &&
       modelRef.startsWith(`${providerId}/`) &&
       cfgIds.includes(modelRef.slice(`${providerId}/`.length).split("#")[0]) &&
-      disabled.includes("opencode") &&
-      localProviderCount === 0;
+      !disabled.includes("opencode") &&
+      !legacySingularFreeOc;
     if (modelOk) {
-      record("OpenCode config", "pass", `${cfgIds.length} models, default ${modelRef}, duplicate built-in disabled, no stale local providers`);
+      record("OpenCode config", "pass", `${cfgIds.length} models, default ${modelRef}, official opencode provider enabled, user MCP preserved (${mcpCount})`);
     } else {
-      record("OpenCode config", "fail", `config mismatch at ${configFile}: models=${cfgIds.length}, live=${liveIds.length}, default=${modelRef || "missing"}, disabled=${JSON.stringify(disabled)}, staleLocalProviders=${localProviderCount}`);
+      record("OpenCode config", "fail", `config mismatch at ${configFile}: models=${cfgIds.length}, live=${liveIds.length}, default=${modelRef || "missing"}, disabled=${JSON.stringify(disabled)}, legacySingularFreeOc=${legacySingularFreeOc}`);
     }
+    if (mcpCount > 0) record("OpenCode MCP", "pass", `${mcpCount} user MCP server(s) preserved`);
+    else record("OpenCode MCP", "warn", "no MCP servers found in config");
     const ds = provider?.models?.[preferredModel];
     if (ds) {
       const effort = ds?.capabilities?.reasoning?.effort || [];
@@ -324,6 +371,26 @@ async function inspect() {
         }
       } else {
         record("usage state directory", "pass", `${stateDir} (writable, no tracked responses yet)`);
+      }
+      for (const [name, validate] of [
+        [
+          "quota.json",
+          (saved) => saved && typeof saved === "object" && saved.buckets && typeof saved.buckets === "object" && saved.lanes && typeof saved.lanes === "object",
+        ],
+        [
+          "fingerprint.json",
+          (saved) => saved && typeof saved === "object" && Array.isArray(saved.tools) && saved.tools.length > 0,
+        ],
+      ]) {
+        const file = path.join(stateDir, name);
+        if (!fs.existsSync(file)) continue;
+        try {
+          const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+          if (!validate(saved)) throw new Error("unexpected shape");
+          record(`state ${name}`, "pass", `${file} is valid`);
+        } catch (err) {
+          record(`state ${name}`, "fail", `${file} is invalid: ${err.message}`);
+        }
       }
     } catch (err) {
       record("usage state directory", "fail", `${stateDir}: ${err.message}`);
@@ -360,24 +427,39 @@ if (fix) {
     }
   }
 
-  const usageFile = path.join(stateDir, "usage.json");
-  if (fs.existsSync(usageFile)) {
+  const stateFiles = [
+    [
+      "usage.json",
+      (saved) => saved && typeof saved === "object" && typeof saved.totals?.totalTokens === "number",
+    ],
+    [
+      "quota.json",
+      (saved) => saved && typeof saved === "object" && saved.buckets && typeof saved.buckets === "object" && saved.lanes && typeof saved.lanes === "object",
+    ],
+    [
+      "fingerprint.json",
+      (saved) => saved && typeof saved === "object" && Array.isArray(saved.tools) && saved.tools.length > 0,
+    ],
+  ];
+  for (const [name, validate] of stateFiles) {
+    const file = path.join(stateDir, name);
+    if (!fs.existsSync(file)) continue;
     let invalid = false;
     try {
-      const saved = JSON.parse(fs.readFileSync(usageFile, "utf8"));
-      if (!saved || typeof saved !== "object" || typeof saved.totals?.totalTokens !== "number") invalid = true;
+      invalid = !validate(JSON.parse(fs.readFileSync(file, "utf8")));
     } catch {
       invalid = true;
     }
     if (invalid) {
       const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(".", "");
-      const archived = path.join(stateDir, `usage.corrupt.${stamp}.bak`);
+      const base = name.replace(/\.json$/, "");
+      const archived = path.join(stateDir, `${base}.corrupt.${stamp}.bak`);
       try {
-        fs.renameSync(usageFile, archived);
-        fixNotes.push(`Archived invalid usage.json to ${archived}`);
+        fs.renameSync(file, archived);
+        fixNotes.push(`Archived invalid ${name} to ${archived}`);
         changed = true;
       } catch (err) {
-        fixNotes.push(`Could not archive invalid usage.json: ${err.message}`);
+        fixNotes.push(`Could not archive invalid ${name}: ${err.message}`);
       }
     }
   }

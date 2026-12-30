@@ -1,10 +1,14 @@
 #!/usr/bin/env bun
-// Merge the local Free OC provider into OpenCode's opencode.json.
-// Preserves unrelated keys (MCP servers, permissions, other agents, ...).
-// Model metadata and variants mirror https://models.opencode.ai/api.json.
-// The active model list is authoritative: models removed upstream disappear
-// from the Free OC provider on the next sync (gateway discovery, doctor,
-// recover, or install).
+// Merge ONLY the local Free OC provider entry into OpenCode's opencode.json.
+//
+// Contract:
+// - Official OpenCode defaults/providers/models are never disabled or modified.
+// - Router models live exclusively under providers["free-oc"].
+// - All user keys (MCP servers, agents, other providers, disabled_providers,
+//   model choice) are preserved exactly. Only `free-oc` is maintained here.
+// - Legacy singular provider.free-oc is removed to avoid duplicate entries.
+// - If the config file is missing, only MCP servers may be restored from a
+//   backup (never old models, providers, agents or other settings).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,12 +25,15 @@ const configDir = process.env.XDG_CONFIG_HOME
 const args = process.argv.slice(2);
 let configArg = null;
 let modelsFileArg = null;
+let restoreMcpFromArg = null;
 let quiet = false;
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
   if (arg === "--quiet" || arg === "-q") quiet = true;
   else if (arg === "--models-file") modelsFileArg = args[++i] || "";
   else if (arg.startsWith("--models-file=")) modelsFileArg = arg.slice("--models-file=".length);
+  else if (arg === "--restore-mcp-from") restoreMcpFromArg = args[++i] || null;
+  else if (arg.startsWith("--restore-mcp-from=")) restoreMcpFromArg = arg.slice("--restore-mcp-from=".length);
   else if (arg === "--config") configArg = args[++i] || null;
   else if (arg.startsWith("--config=")) configArg = arg.slice("--config=".length);
   else if (!arg.startsWith("-")) configArg = arg;
@@ -167,11 +174,65 @@ async function resolveActiveModels() {
   return { list: fallback, source: "bundled-catalog" };
 }
 
+/** Extract ONLY the mcp/mcpServers block from a config or backup file. */
+function readMcpFromFile(file) {
+  if (!file || !fs.existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (raw && typeof raw === "object") {
+      if (raw.mcp && typeof raw.mcp === "object" && !Array.isArray(raw.mcp)) {
+        return { key: "mcp", value: raw.mcp };
+      }
+      if (raw.mcpServers && typeof raw.mcpServers === "object" && !Array.isArray(raw.mcpServers)) {
+        return { key: "mcpServers", value: raw.mcpServers };
+      }
+    }
+  } catch {
+    // Ignore malformed/invalid backups; never copy non-MCP data.
+  }
+  return null;
+}
+
+/** Find the newest backup under ~/backups/free-oc that carries MCP servers. */
+function findNewestBackupMcp() {
+  const root = path.join(HOME, "backups", "free-oc");
+  if (!fs.existsSync(root)) return null;
+  const candidates = [];
+  const visit = (dir, depth) => {
+    if (depth > 2) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) visit(full, depth + 1);
+      else if (entry.isFile() && /^opencode\.json(?:\.|$)/.test(entry.name)) {
+        try {
+          candidates.push({ file: full, mtime: fs.statSync(full).mtimeMs });
+        } catch {}
+      }
+    }
+  };
+  visit(root, 0);
+  candidates.sort((a, b) => b.mtime - a.mtime);
+  for (const candidate of candidates) {
+    const mcp = readMcpFromFile(candidate.file);
+    if (mcp && Object.keys(mcp.value).length > 0) return { ...mcp, from: candidate.file };
+  }
+  return null;
+}
+
 function loadConfig() {
   if (!fs.existsSync(configFile)) return { $schema: "https://opencode.ai/config.json" };
   const raw = fs.readFileSync(configFile, "utf8");
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : fail(`Cannot parse ${configFile}: config root must be an object`);
   } catch (err) {
     console.error(`Cannot parse ${configFile}: ${err.message}`);
     console.error("Refusing to overwrite an invalid config. Fix it or move it aside first.");
@@ -193,31 +254,27 @@ function backupConfig() {
   return target;
 }
 
-function isLocalURL(url) {
-  return typeof url === "string" && /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(url);
-}
-
-function providerURL(entry) {
-  return entry && typeof entry === "object"
-    ? entry.options?.baseURL || entry.settings?.baseURL || null
-    : null;
-}
-
-function isLocalProvider(entry) {
-  return isLocalURL(providerURL(entry));
-}
-
-function isLegacySingularProvider(id, entry) {
-  // The singular `provider` map is the legacy schema. Drop its local gateway
-  // entry (including an older `free-oc` entry) as well as other local entries.
-  return id === providerId || isLocalProvider(entry);
-}
-
 const config = loadConfig();
 const { list: activeList, source: modelsSource } = await resolveActiveModels();
 
-// Authoritative active set: if the gateway/file reports 9 models, those exact
-// 9 are used (no stale union with the bundled catalog). Removed models vanish.
+// If the config has no MCP block at all, restore ONLY MCP servers from the
+// explicit backup or the newest backup under ~/backups/free-oc. Nothing else
+// from a backup (models, providers, agents, settings) is ever copied.
+let restoredMcpFrom = null;
+if (!config.mcp && !config.mcpServers) {
+  const seeded = restoreMcpFromArg
+    ? (() => {
+        const mcp = readMcpFromFile(restoreMcpFromArg);
+        return mcp ? { ...mcp, from: restoreMcpFromArg } : null;
+      })()
+    : findNewestBackupMcp();
+  if (seeded) {
+    config[seeded.key] = seeded.value;
+    restoredMcpFrom = seeded.from;
+  }
+}
+
+// Authoritative active set for the Free OC provider only.
 const byId = new Map();
 for (const raw of activeList) {
   byId.set(raw.id, raw);
@@ -237,20 +294,28 @@ const defaultRef = hasPreferred
   : `${providerId}/${defaultModelId}`;
 const modelRef = process.env.FREE_OC_MODEL || defaultRef;
 
-// Drop older local provider entries (including the legacy singular schema and
-// entries talking to another loopback port).
-if (config.provider && typeof config.provider === "object") {
-  for (const [id, entry] of Object.entries(config.provider)) {
-    if (isLegacySingularProvider(id, entry)) delete config.provider[id];
+// Never disable OpenCode's built-in/official provider. Only remove the entry
+// this project historically added ("opencode") while preserving all other
+// user-chosen disabled_providers entries.
+if (Array.isArray(config.disabled_providers)) {
+  const kept = config.disabled_providers.filter((id) => id !== "opencode");
+  if (kept.length === 0) delete config.disabled_providers;
+  else config.disabled_providers = kept;
+}
+
+// Remove only the legacy singular free-oc entry (duplicate prevention).
+// Other entries in the singular `provider` map belong to the user and remain.
+if (config.provider && typeof config.provider === "object" && !Array.isArray(config.provider)) {
+  if (Object.prototype.hasOwnProperty.call(config.provider, providerId)) {
+    delete config.provider[providerId];
   }
   if (Object.keys(config.provider).length === 0) delete config.provider;
 }
-if (config.providers && typeof config.providers === "object") {
-  for (const [id, entry] of Object.entries(config.providers)) {
-    if (id !== providerId && isLocalProvider(entry)) delete config.providers[id];
-  }
+
+// Maintain ONLY providers["free-oc"]; leave every other provider untouched.
+if (!config.providers || typeof config.providers !== "object" || Array.isArray(config.providers)) {
+  config.providers = {};
 }
-if (!config.providers || typeof config.providers !== "object") config.providers = {};
 config.providers[providerId] = {
   name: "Free OC",
   package: "@opencode/ai/providers/openai-compatible",
@@ -258,44 +323,23 @@ config.providers[providerId] = {
   models,
 };
 
-// The built-in `opencode` provider exposes the same free models directly and
-// shows a duplicate entry in the model picker. Disable it so only the bypass
-// provider ("Free OC") remains visible for these models.
-const disabled = new Set(Array.isArray(config.disabled_providers) ? config.disabled_providers : []);
-disabled.add("opencode");
-config.disabled_providers = [...disabled];
-
-// Preserve a valid user-chosen Free OC model across automatic syncs; set the
-// default (DeepSeek #max) when the current value is missing, legacy or removed.
+// Default model: preserve explicit user choice (including official models).
+// Manage only missing/empty defaults or references inside free-oc.
 const currentModel = typeof config.model === "string" ? config.model : "";
-const currentTail = currentModel.startsWith(`${providerId}/`)
-  ? currentModel.slice(providerId.length + 1).split("#")[0]
-  : "";
-if (process.env.FREE_OC_MODEL || !currentModel || !models[currentTail]) {
+if (process.env.FREE_OC_MODEL) {
   config.model = modelRef;
-} else if (currentModel === `${providerId}/${preferredModelId}` && hasPreferred) {
-  config.model = `${providerId}/${preferredModelId}#${defaultVariant}`;
-}
-
-if (config.agent && typeof config.agent === "object") {
-  for (const [name, agent] of Object.entries(config.agent)) {
-    if (!agent || typeof agent !== "object" || !agent.model) continue;
-    const value = String(agent.model);
-    const slash = value.indexOf("/");
-    const tail = slash >= 0 ? value.slice(slash + 1).split("#")[0] : "";
-    if (!value.startsWith(`${providerId}/`) && models[tail]) {
-      // Point stale references to any old provider at the matching local model.
-      agent.model = `${providerId}/${tail}${tail === preferredModelId && hasPreferred ? `#${defaultVariant}` : ""}`;
-      continue;
-    }
-    if (name === "explorer" && !value.startsWith(`${providerId}/`)) {
-      agent.model = modelRef;
-    } else if (value.startsWith(`${providerId}/`) && !models[tail]) {
-      agent.model = modelRef;
-    }
+} else if (!currentModel) {
+  config.model = modelRef;
+} else if (currentModel.startsWith(`${providerId}/`)) {
+  const currentTail = currentModel.slice(providerId.length + 1).split("#")[0];
+  if (!models[currentTail]) {
+    config.model = modelRef;
+  } else if (currentModel === `${providerId}/${preferredModelId}` && hasPreferred) {
+    config.model = `${providerId}/${preferredModelId}#${defaultVariant}`;
   }
 }
 
+// Do not touch config.agent, config.mcp, other providers, permissions, etc.
 const nextText = JSON.stringify(config, null, 2) + "\n";
 const previousText = fs.existsSync(configFile) ? fs.readFileSync(configFile, "utf8") : null;
 if (previousText === nextText) {
@@ -324,5 +368,6 @@ console.log(`Configured ${configFile}`);
 console.log(`  provider: ${providerId} (Free OC) -> ${baseURL} (apiKey: public)`);
 console.log(`  default model: ${config.model}`);
 console.log(`  models: ${Object.keys(models).length} (active catalog source: ${modelsSource})`);
-console.log(`  disabled duplicate built-in provider: opencode`);
+console.log(`  official OpenCode provider: untouched/enabled`);
+if (restoredMcpFrom) console.log(`  mcp servers restored only from backup: ${restoredMcpFrom}`);
 if (backup) console.log(`  backup: ${backup}`);

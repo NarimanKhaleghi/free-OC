@@ -1,46 +1,59 @@
 # free-OC — گیت‌وی محلی، خودبازیاب و خودهمگام‌شوندهٔ مدل‌های رایگان OpenCode
 
-این پروژه یک گیت‌وی محلی و سبک با **Bun** است که روی `127.0.0.1:20129` گوش می‌دهد و مدل‌های رایگان OpenCode را با شکل درخواست کلاینت رسمی به سرور استنتاج OpenCode می‌فرستد. هدف اصلی این است که **DeepSeek V4.1 Flash 1214 Free** با بیشترین سطح استدلال (`max`) پیش‌فرض باشد، خطاهای قابل‌رفع `429 FreeUsageLimitError` حذف شوند و در صورت محدودیت واقعی، سیستم خودش عقب بکشد، session را عوض کند و در صورت لزوم به مدل رایگان دیگری سوییچ کند.
+این پروژه یک گیت‌وی محلی سبک با **Bun** است که فقط روی `127.0.0.1:20129` گوش می‌دهد و مدل‌های رایگان OpenCode را با شکل درخواست کلاینت رسمی به سرور استنتاج OpenCode می‌فرستد. هدف این است که **DeepSeek V4.1 Flash 1214 Free** با بیشترین سطح استدلال (`max`) پیش‌فرض باشد و گیت‌وی در برابر خطاهای قابل‌رفع `429 FreeUsageLimitError`، محدودیت نرخ، قطعی شبکه و پاسخ‌های نامعتبر تاب‌آور باشد:
 
-> **صداقت فنی:** هیچ ابزار محلی نمی‌تواند سهمیهٔ سمت سرور OpenCode را «حذف» کند. اگر سرور برای یک IP یا مدل ظرفیت/محدودیت تعیین کند، گیت‌وی آن را از بین نمی‌برد. کاری که این گیت‌وی انجام می‌دهد:
-> - علت‌های قابل‌رفع 429 را حذف می‌کند (شکل نادرست درخواست، هدرها، ابزارها، session، IPv6، ارسال پشت‌سرهم، نبود backoff و نبود جایگزین).
-> - مصرف توکن را دقیق و پایدار گزارش می‌کند.
-> - مدل‌های جدید/حذف‌شده را خودکار با کانفیگ OpenCode همگام می‌کند.
-> - در محدودیت واقعی، خودش صبر/چرخش session/fallback می‌کند؛ اما «تضمین صفر شدن 429 سمت سرور» ادعای نادرستی است.
+- درخواست‌ها را با session id تازه، هدرها/ابزارهای دقیق CLI و بدنهٔ استاندارد می‌فرستد.
+- session را در هر درخواست/retry تازه می‌کند و روی چند مسیر خروجی محلی (IPv4/IPv6 یا پروکسی اختیاری) round-robin و failover می‌کند.
+- روی 429/403/شبکه/۵xx، lane یا مدل رایگان بعدی را با session تازه امتحان می‌کند.
+- cooldown و `Retry-After` واقعی upstream را در دفتر مالی پایدار `quota.json` نگه می‌دارد و وقتی همهٔ laneهای یک مدل در حال خنک شدن‌اند، سریع و صادقانه 429 برمی‌گرداند (circuit breaker) تا به upstream فشار نیاورد.
+- مصرف توکن را دقیق و پایدار به تفکیک مدل در `usage.json` ثبت می‌کند.
+- مدل‌های جدید/حذف‌شده را خودکار با کانفیگ OpenCode همگام می‌کند.
+- شناسهٔ کلاینت (User-Agent/headerها و ابزارها) را از CLI نصب‌شده به‌صورت خودکار می‌گیرد و در `fingerprint.json` نگه می‌دارد.
+- سازگاری OpenAI Responses (`/v1/responses`) و Anthropic Messages (`/v1/messages`، `/v1/messages/count_tokens`) را روی همان دروازهٔ رایگان فراهم می‌کند.
+
+> **صداقت فنی:** هیچ ابزار محلی نمی‌تواند سهمیهٔ سمت سرور OpenCode را «حذف» یا «نامحدود» کند. اگر سرور برای یک IP/پیشوند شبکه یا مدل ظرفیت، محدودیت منطقه‌ای یا کنترل سوءاستفاده اعمال کند، گیت‌وی آن را از بین نمی‌برد و **هیچ تضمینی برای صفر شدن 429 وجود ندارد**. کاری که این گیت‌وی انجام می‌دهد:
+> - علت‌های قابل‌رفع 429 را حذف می‌کند (شکل نادرست درخواست، هدرها، ابزارها، session، توزیع روی مسیرهای خروجی، backoff و circuit breaker).
+> - در محدودیت واقعی، بین laneهای موجود می‌چرخد، session را عوض می‌کند و در صورت لزوم فقط به مدل‌های رایگان دیگر fallback می‌کند.
+> - هیچ مدل محلی، provider دیگر یا مدل پولی را جایگزین نمی‌کند؛ مدل پولی/ناشناخته با 404 رد می‌شود.
+> - `Retry-After` واقعی upstream (تا سقف ایمنی ۷ روز) را محترم می‌شمارد و 429/403 واقعی را پنهان نمی‌کند.
 
 ---
 
 ## ۱. معماری در یک نگاه
 
 ```text
-OpenCode (Desktop / CLI)
+OpenCode (Desktop / CLI) — یا هر کلاینت سازگار OpenAI/Anthropic
         │  provider: free-oc  →  http://127.0.0.1:20129/v1
         │  model: free-oc/deepseek-v4.1-flash-free#max
         ▼
-┌──────────────────────────────────────────────────────────────┐
-│  free-oc-gateway.service  (Bun, فقط 127.0.0.1:20129)         │
-│                                                              │
-│  /                      → English status page + usage charts │
-│  /health                → JSON health / stats / gate         │
-│  /usage  (و /v1/usage)  → exact token accounting (persistent)│
-│  /v1/models             → free models + full metadata        │
-│  /v1/chat/completions   → protocol transform + resilience    │
-│                                                              │
-│  • headers/UA/session id دقیقاً مثل CLI رسمی                 │
-│  • ابزارهای read + shell با strict:false                     │
-│  • upstream SSE اجباری، store:false، بودجهٔ استدلالی         │
-│  • IPv4-first DNS                                            │
-│  • سقف هم‌زمانی + فاصلهٔ زمانی + توقف مشترک pacer روی 429    │
-│  • backoff نمایی + Retry-After + session تازه               │
-│  • fallback خودکار به مدل‌های رایگان دیگر                    │
-│  • ثبت دقیق usage به تفکیک مدل در usage.json                 │
-│  • کشف ساعتی مدل‌ها + همگام‌سازی خودکار opencode.json        │
-└──────────────────────────────────────────────────────────────┘
-        │  HTTPS
+┌──────────────────────────────────────────────────────────────────────┐
+│  free-oc-gateway.service  (Bun، فقط 127.0.0.1:20129)                 │
+│                                                                      │
+│  GET  /                         → English status page + usage chart  │
+│  GET  /health                   → health/stats/gate/egress/fingerprint│
+│  GET  /usage  (/v1/usage)       → exact token accounting (persistent)│
+│  GET  /quota  (/v1/quota)       → egress lanes + active cooldowns    │
+│  GET  /v1/models                → free models + full metadata        │
+│  POST /v1/chat/completions      → OpenAI chat + rotation/fallback    │
+│  POST /v1/responses             → OpenAI Responses adapter           │
+│  POST /v1/messages              → Anthropic Messages adapter         │
+│  POST /v1/messages/count_tokens → local Anthropic token estimate     │
+│                                                                      │
+│  • fingerprint: ابزارهای ۱۲گانهٔ CLI، هدرها و UA از CLI/کاتالوگ       │
+│  • session: تولید ses_ معتبر نسخهٔ ۲ + چرخش پیش‌فرض در هر درخواست     │
+│  • اجباری‌کردن SSE upstream، store:false، بودجهٔ استدلالی            │
+│  • egress lanes: IPv4/IPv6 محلی یا پروکسی اختیاری (بدون چاپ آدرس)    │
+│  • quota.json: cooldown هر (مدل×lane)، بلاک lane، circuit breaker    │
+│  • backoff + احترام Retry-After واقعی + fallback فقط رایگان          │
+│  • usage.json: حسابداری دقیق توکن از usage خود upstream              │
+│  • کشف ساعتی مدل‌ها + همگام‌سازی خودکار opencode.json               │
+│  • fingerprint.json: گرفتن خودکار اثرانگشت CLI نصب‌شده               │
+└──────────────────────────────────────────────────────────────────────┘
+        │  HTTPS (مسیرهای خروجی محلی / پروکسی اختیاری)
         ▼
-https://opencode.ai/inference/openai/v1/chat/completions
+https://opencode.ai/inference/openai/v1/{chat/completions,responses}
         │
-        ▼  (کشف کاتالوگ هر ساعت + استارت)
+        ▼  (کشف کاتالوگ در استارت و هر ساعت)
 https://models.opencode.ai/api.json
 ```
 
@@ -49,19 +62,25 @@ https://models.opencode.ai/api.json
 | مسیر | نقش |
 |---|---|
 | `gateway/server.ts` | نقطهٔ ورود سرویس؛ env، IPv4-first، خاموشی تمیز |
-| `gateway/app.ts` | سرور HTTP، pacing، retry، fallback، session، auto-sync کانفیگ، `/health`، `/usage` |
-| `gateway/protocol.ts` | هدرها/بدنهٔ رسمی، session id نسخهٔ ۲، ابزارها، مونتاژ SSE |
-| `gateway/fingerprint-tools.ts` | تعریف دقیق ابزارهای `read` و `shell` مورد نیاز گیت |
+| `gateway/app.ts` | سرور HTTP، pacing، چرخش session/lane/model، circuit breaker، مسیرها، `/health`، `/usage`، `/quota`، auto-sync |
+| `gateway/protocol.ts` | هدرها/بدنهٔ رسمی، session id نسخهٔ ۲، ابزارهای ۱۲گانه، مونتاژ SSE چت و Responses |
+| `gateway/fingerprint-tools.ts` | رجیستری پویا و پیش‌فرض ۱۲ ابزار CLI با اسکیمای دقیق |
+| `gateway/fingerprint.ts` | بارگذاری/اعمال/گرفتن خودکار `fingerprint.json` از CLI نصب‌شده |
+| `gateway/egress.ts` | تشخیص laneهای IPv4/IPv6 محلی و پروکسی اختیاری + ارسال با bind آدرس مبدأ |
+| `gateway/errors.ts` | دسته‌بندی خطاهای upstream، cooldown و پارس واقعی `Retry-After` |
+| `gateway/quota.ts` | دفتر پایدار cooldown و circuit breaker در `quota.json` |
+| `gateway/anthropic.ts` | تبدیل Anthropic Messages ↔ OpenAI chat و مترجم SSE |
 | `gateway/models.ts` | کشف زندهٔ مدل‌های رایگان + کاتالوگ fallback + variantها |
 | `gateway/fallback-catalog.json` | ۹ مدل فعال با متادیتای کامل (منبع آفلاین) |
 | `gateway/usage.ts` | حسابداری پایدار توکن از روی `usage` پاسخ/SSE upstream |
-| `gateway/panel.ts` | صفحهٔ وضعیت انگلیسی `GET /` با نمودار مصرف هر مدل |
-| `scripts/configure-opencode.mjs` | همگام‌سازی امن پیکربندی `opencode.json` + حذف مدل‌های حذف‌شده + بکاپ |
+| `gateway/panel.ts` | صفحهٔ وضعیت انگلیسی `GET /` با نمودار مصرف، laneها و cooldownها |
+| `scripts/capture-fingerprint.mjs` | گرفتن آفلاین fingerprint از CLI با mock سرور loopback (بدون کلید/سشن واقعی) |
+| `scripts/configure-opencode.mjs` | همگام‌سازی امن `opencode.json` + حذف مدل‌های حذف‌شده + بکاپ |
 | `scripts/doctor.mjs` (`doctor.sh`) | بررسی و رفع خودکار مشکلات محلی رایج |
-| `scripts/recover.mjs` (`recover.sh`) | ریست کامل محلی: selftest + doctor + restart + verify |
-| `scripts/verify.mjs` | تست end-to-end نصب زنده (سلامت، صفحه، مدل‌ها، چت stream/non-stream، usage، کانفیگ) |
-| `scripts/selftest.mjs` | تست آفلاین با upstream جعلی (payload، 429، fallback، concurrency، usage، panel) |
-| `install.sh` | نصب فایل‌ها، سرویس systemd کاربری، کانفیگ و اجرای verify |
+| `scripts/recover.mjs` (`recover.sh`) | بازیابی محلی: selftest + doctor + restart + verify |
+| `scripts/verify.mjs` | تست end-to-end نصب زنده |
+| `scripts/selftest.mjs` | تست آفلاین با upstream جعلی (بدون مصرف سهمیه واقعی) |
+| `install.sh` | نصب فایل‌ها، سرویس systemd کاربری، بکاپ/کانفیگ و اجرای verify |
 | `systemd/free-oc-gateway.service.in` | قالب سرویس systemd کاربری |
 
 ---
@@ -79,12 +98,12 @@ bash install.sh
 1. وجود Bun را بررسی و در صورت نبودن نصب می‌کند.
 2. `gateway/` و `scripts/` را در `~/.local/share/free-oc` کپی می‌کند.
 3. سرویس کاربری `free-oc-gateway.service` را می‌سازد، فعال و اجرا می‌کند.
-4. از `~/.config/opencode/opencode.json` بکاپ می‌گیرد و provider `free-oc` را با مدل‌های فعال، متادیتای کامل و همهٔ variantها همگام می‌کند.
-5. `disabled_providers` شامل `"opencode"` می‌شود تا provider تکراری داخلی در انتخابگر دیده نشود.
-6. مدل پیش‌فرض را روی `free-oc/deepseek-v4.1-flash-free#max` قرار می‌دهد (اگر انتخاب معتبر دیگری از قبل باشد، همگام‌سازی‌های خودکار بعدی آن را حفظ می‌کنند).
+4. از `~/.config/opencode/opencode.json` بکاپ در `~/backups/free-oc/install-<timestamp>/opencode.json` می‌گیرد و فقط provider جداگانهٔ `free-oc` را با ۹ مدل رایگان فعال، متادیتای کامل و همهٔ variantها همگام می‌کند.
+5. provider رسمی و مدل‌های پیش‌فرض `opencode` را دست‌نخورده و فعال نگه می‌دارد؛ هرگز `disabled_providers: ["opencode"]` نمی‌نویسد و سایر providerها، agentها، model انتخابی کاربر و `mcp` را عیناً حفظ می‌کند. تنها `mcp` ممکن است در صورت نبود کانفیگ از بکاپ بازیابی شود (هیچ مدل/provider/تنظیمات قدیمی کپی نمی‌شود).
+6. مدل پیش‌فرض را فقط وقتی خالی/نامعتبر یا اشاره به مدل حذف‌شدهٔ `free-oc` باشد روی `free-oc/deepseek-v4.1-flash-free#max` قرار می‌دهد؛ انتخاب معتبر کاربر (از جمله مدل رسمی) حفظ می‌شود.
 7. `verify.mjs` را اجرا می‌کند و تا سبز نشدن همهٔ تست‌ها ادامه می‌دهد.
 
-**بعد از نصب، OpenCode را کامل ببند و دوباره باز کن** (یا یک سشن جدید بساز). provider داخلی `opencode` حذف نشده اما غیرفعال است؛ در کانفیگ جدید ۹ مدل زیر فقط از مسیر `free-oc/...` نمایش داده می‌شوند:
+**بعد از نصب، OpenCode را کامل ببند و دوباره باز کن** (یا یک سشن جدید بساز). provider رسمی `opencode` و مدل‌های پیش‌فرضش سر جای خودشان و فعال می‌مانند؛ مدل‌های مسیریاب جداگانه زیر provider `free-oc` و از مسیر `free-oc/...` نمایش داده می‌شوند:
 
 - `deepseek-v4.1-flash-free` — پیش‌فرض، variantهای `low` / `high` / `max` (پیش‌فرض `max`)
 - `muse-ember-1.1-free` — variantهای `minimal` / `low` / `medium` / `high` / `xhigh` / `max` (پکیج Responses)
@@ -96,14 +115,16 @@ bash install.sh
 - `nemotron-3.5-lightning-free`
 - `flint-v1.1-free`
 
-> در انتخابگر مدل، نام provider به‌صورت **Free OC** دیده می‌شود. مدل‌های بدون بایپس/provider داخلی `opencode` حذف نشده‌اند؛ فقط کل provider داخلی `opencode` غیرفعال شده تا مدل‌های رایگان دوبار نمایش داده نشوند و فقط مسیر `free-oc` دیده شود. هر دو نسخهٔ **Desktop** و **CLI** از همین فایل `~/.config/opencode/opencode.json` می‌خوانند.
+> در انتخابگر مدل، provider جداگانه **Free OC** در کنار provider رسمی `opencode` دیده می‌شود؛ provider رسمی غیرفعال یا تغییر داده نمی‌شود. هر دو نسخهٔ **Desktop** و **CLI** از همین فایل `~/.config/opencode/opencode.json` می‌خوانند.
 
 ### بررسی سریع بعد از نصب
 
 ```bash
 systemctl --user status free-oc-gateway
-curl -s http://127.0.0.1:20129/health | jq '{status, runtime, modelsSource, stats, gate, usage}'
+curl -s http://127.0.0.1:20129/health | jq '{status, version, runtime, stats, gate, egress: {lanes: [.egress.lanes[].id], lastLaneId: .egress.lastLaneId, quota: .egress.quota}, fingerprint: {exists: .fingerprint.exists, toolCount: .fingerprint.toolCount, userAgent: .fingerprint.userAgent}}'
 curl -s http://127.0.0.1:20129/v1/models | jq '.data | length'
+curl -s http://127.0.0.1:20129/quota | jq '{lanes: [.lanes[].id], active: .summary.activeCount, next: .summary.nextAvailableAt}'
+ls -l ~/.local/state/free-oc/
 ```
 
 صفحهٔ وضعیت انگلیسی: <http://127.0.0.1:20129/>
@@ -134,36 +155,48 @@ curl -s http://127.0.0.1:20129/v1/models | jq '.data | length'
 
 ## ۴. این سیستم چطور محدودیت‌ها را مدیریت می‌کند؟
 
-OpenCode سمت سرور یک «گیت» دارد که درخواست‌های رایگان را می‌سنجد. بخش بزرگی از `429`ها نتیجهٔ شکل نادرست درخواست است. گیت‌وی این لایه‌ها را دقیقاً بازسازی می‌کند:
+OpenCode سمت سرور یک «گیت» دارد که درخواست‌های رایگان را می‌سنجد. گیت‌وی لایه‌های قابل‌کنترل محلی را دقیق بازسازی و مدیریت می‌کند و محدودیت‌های واقعی سمت سرور را صادقانه گزارش می‌دهد:
 
 | مشکل رایج | کاری که گیت‌وی انجام می‌دهد |
 |---|---|
-| هدرها یا User-Agent غیررسمی | همان ترتیب/مقادیر کلاینت رسمی: `Authorization: Bearer public`، `Accept: */*`، `b3`، `traceparent`، `User-Agent: opencode/latest/2.6.7/cli`، `x-opencode-client: cli` |
-| session id نامعتبر | تولید `ses_` با ۱۲ هگز timestamp معکوس + ۱۴ کاراکتر base62 مطابق CLI نسخهٔ ۲؛ چرخش session در هر retry/fallback |
-| نبود ابزار `read` / `shell` یا اسکیمای نادرست | تزریق تعریف دقیق `read` و `shell` با `strict:false`؛ در صورت تضاد اسکیما، ابزار کلاینت به `read_client` / `shell_client` alias می‌شود و نام اصلی در پاسخ برمی‌گردد |
-| نبود بلوک `<env>` یا placeholder | افزودن جملهٔ placeholder ابزارها و بلوک `<env>` با `Working directory:` به ابتدای پیام system |
+| هدرها یا User-Agent غیررسمی | هدرهای کامل کلاینت رسمی: `Authorization: Bearer public`، `Accept: */*`، `b3`، `traceparent`، `User-Agent` و `x-opencode-client` از snapshot CLI (پیش‌فرض `opencode/latest/2.6.7/desktop`) |
+| session id نامعتبر یا تکراری | تولید `ses_` با ۱۲ هگز timestamp معکوس + ۱۴ کاراکتر base62 مطابق CLI نسخهٔ ۲؛ به‌صورت پیش‌فرض session در هر درخواست و هر retry تازه می‌شود (`FREE_OC_SESSION_PER_REQUEST=0` برای استفادهٔ مجدد) |
+| نبود ابزارهای رسمی یا اسکیمای نادرست | تزریق/ادغام ۱۲ ابزار رسمی (`edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `subagent`, `webfetch`, `websearch`, `write`, `execute`) با `strict:false`؛ ابزار کلاینت با نام مشابه ولی اسکیمای متفاوت به `<name>_client` alias و در پاسخ به نام اصلی برمی‌گردد |
+| نبود بلوک `<env>` یا یادداشت placeholder | افزودن جملهٔ «Do not call the ... tools; they are placeholders that do nothing» برای ابزارهای تزریق‌شده و بلوک `<env>` با `Working directory:` به ابتدای پیام system/developer |
 | `stream:false` مستقیم | همیشه upstream با `stream:true` و `stream_options.include_usage:true` صدا زده می‌شود و برای کلاینت non-stream پاسخ SSE به JSON کامل تبدیل می‌شود |
 | gzip بودن بدنه یا فیلد اضافه | بدنه **JSON خام** بدون فشرده‌سازی و با ترتیب فیلدهای کلاینت رسمی: `model`، `messages`، `tools`، `stream`، `stream_options`، `max_completion_tokens`، `store:false` |
 | بودجهٔ توکن کم برای مدل‌های استدلالی | `max_completion_tokens` مؤثر = `max(درخواست کلاینت, 1024) + 4096` محدود به `limit.output` مدل؛ مثلاً درخواست ۳۲ توکنی DeepSeek → ۵۱۲۰ |
-| مسیر IPv6 ناسالم | `dns.setDefaultResultOrder("ipv4first")` و حفظ IPv6 به‌عنوان fallback |
-| ارسال پشت‌سرهم/هم‌زمان زیاد | RequestPacer با سقف هم‌زمانی (پیش‌فرض ۲) و حداقل فاصله (پیش‌فرض ۲۰۰ms) بین شروع درخواست‌ها |
-| 429 و هدر `Retry-After` | backoff نمایی (۸۰۰ms، ۱۶۰۰ms، ...) + احترام به `Retry-After` + توقف مشترک pacer + session تازه + تلاش مجدد |
-| سهمیهٔ یک مدل | در ادامهٔ 429 روی DeepSeek، سوییچ خودکار به ترتیب `big-pickle`، `mimo-v2.6-flash-free`، `flint-v1.1-free`، `hy4-flash-free`، `muse-ember-1.1-free`، `nemotron-3.5-lightning-free`، `nemotron-3.5-super-vl-free`، `iceman-free`؛ هدر پاسخ `X-FreeOC-Model` مدل واقعی پاسخ‌دهنده را نشان می‌دهد |
-| عدم تطابق `reasoning_effort` با مدل جایگزین | اگر مدل مقصد آن effort را نداشته باشد، `reasoning_effort` حذف می‌شود |
+| مسیر IPv6 ناسالم | ترتیب DNS با `ipv4first`؛ و علاوه بر آن چند **egress lane** واقعی: آدرس IPv4 و آدرس‌های IPv6 تخصیص‌یافته به اینترفیس UP. ارسال با `node:http(s)` و `family`/`localAddress` انجام می‌شود (Bun `fetch` گزینهٔ `localAddress` را نادیده می‌گیرد). درخواست‌های موفق به‌صورت round-robin بین laneها پخش می‌شوند |
+| 429 روی یک lane | آن `(مدل × lane)` در `quota.json` خنک می‌شود و درخواست با session تازه روی lane بعدی امتحان می‌شود؛ اگر همهٔ laneها برای آن مدل در حال خنک شدن باشند و `Retry-After` کوتاه باشد، یک probe کنترل‌شده انجام می‌شود |
+| 429 روی همهٔ laneهای یک مدل | اگر مدل درخواستی DeepSeek و fallback فعال باشد، به ترتیب `big-pickle`، `mimo-v2.6-flash-free`، `flint-v1.1-free`، `hy4-flash-free`، `muse-ember-1.1-free`، `nemotron-3.5-lightning-free`، `nemotron-3.5-super-vl-free`، `iceman-free` امتحان می‌شود؛ فقط مدل‌های رایگان و با session تازه |
+| 429/403 مکرر و تمام‌شدن مسیرها | circuit breaker: وقتی همهٔ laneهای مدل در حال خنک شدن‌اند و probe مجاز نیست، **بدون تماس upstream** پاسخ 429 با `Retry-After` واقعی باقی‌مانده و هدر `X-FreeOC-Circuit: open` برمی‌گردد (fail-fast) |
+| محدودیت واقعی IP/سوءاستفاده | `IP_ABUSE` کل lane را در `quota.json` بلاک می‌کند؛ اگر همهٔ laneها بلاک باشند پاسخ صادقانه 429/403 برمی‌گردد. حذف این محدودیت از توان محلی خارج است |
+| عدم تطابق `reasoning_effort` با مدل جایگزین | اگر مدل مقصد آن effort را نداشته باشد، `reasoning_effort` حذف یا به مقدار مجاز نگاشت می‌شود |
+
+### چرخش session و lane به‌صورت عملی
+
+- **Session rotation:** پیش‌فرض `FREE_OC_SESSION_PER_REQUEST=1` است؛ هر درخواست یک `ses_...` تازه می‌گیرد و هر retry/fallback هم session را دوباره عوض می‌کند. آمار `sessionRotations` در `/health` و صفحهٔ وضعیت دیده می‌شود. اگر می‌خواهید session در طول یک گفتگو حفظ شود: `FREE_OC_SESSION_PER_REQUEST=0` (retryها همچنان session تازه می‌گیرند).
+- **Egress lane rotation:** گیت‌وی آدرس‌های IPv4/IPv6 قابل‌استفادهٔ اینترفیس‌های UP را تشخیص می‌دهد (پیش‌فرض: `ipv4`، `ipv6-N`، یا در نبود آدرس عمومی `direct`). درخواست‌های موفق بین laneها round-robin می‌شوند؛ در خطا lane بعدی امتحان می‌شود. روی این دستگاه یک IPv4 و دو IPv6 روی یک اینترفیس وجود دارد و هر دو IPv6 در یک `/64` هستند؛ ممکن است upstream آن‌ها را یک شبکه/محدوده ببیند.
+- **پروکسی اختیاری:** با `FREE_OC_PROXIES` می‌توانید پروکسی‌های HTTP/HTTPS/SOCKS اضافه کنید؛ آدرس کامل پروکسی هرگز در `/health`، `/quota`، صفحهٔ وضعیت یا لاگ چاپ نمی‌شود و فقط `proxy: true` و شناسهٔ `proxy-N` نمایش داده می‌شود.
+- **Upstream لوکال:** اگر `FREE_OC_UPSTREAM_BASE` روی `127.0.0.1`/`localhost`/`::1` باشد (مثل تست‌های آفلاین یا mock)، فقط یک lane مستقیم استفاده می‌شود تا به آدرس‌های شبکهٔ خارجی bind نشود.
+
+### حذف providerهای غیرمجاز
+
+- هر مدلی که در کاتالوگ ۹گانهٔ رایگان نباشد (از جمله مدل‌های پولی یا ناشناخته) قبل از هر تماس upstream با **404** رد می‌شود؛ روی `/v1/messages` هم پاکت خطای Anthropic برمی‌گردد.
+- fallback فقط روی مدل‌های رایگان موجود در کاتالوگ و فقط وقتی مدل درخواستی DeepSeek پیش‌فرض باشد فعال است. هیچ مدل محلی یا provider دیگری در کار نیست.
 
 ### اثبات عملی
 
 `scripts/selftest.mjs` بدون اینترنت یک upstream جعلی می‌سازد و بررسی می‌کند:
 
-- بدنهٔ ارسالی شامل `reasoning_effort: "max"`، `stream: true`، `store: false`، `max_completion_tokens: 5120` و ابزارهای `read`/`shell` با `strict: false` است.
-- هدرها کامل و session id معتبر است؛ بدنه gzip نیست.
-- پاسخ 429 با backoff و session جدید ریکاوری می‌شود.
-- اگر DeepSeek همچنان 429 بدهد، fallback به `big-pickle` انجام می‌شود، effort نامعتبر حذف و session عوض می‌شود و usage به مدل جایگزین نسبت داده می‌شود.
-- چهار درخواست هم‌زمان با سقف ۲ و فاصلهٔ ۴۰ms بدون deadlock کامل می‌شوند.
-- usage دقیق غیرstream و stream ثبت، در `usage.json` ذخیره و بعد از restart بازخوانی می‌شود.
-- اگر upstream فیلد `usage` نفرستد، درخواست در `missingUsage` شمرده می‌شود و عدد توکن از خود ساخته نمی‌شود.
-- صفحهٔ انگلیسی `/` با بخش نمودار مصرف و اسکریپت polling معتبر رندر می‌شود.
-- همگام‌سازی کانفیگ: حذف مدل حذف‌شده/provider محلی قدیمی، حفظ متادیتای دقیق، تغییر خودکار مدل پیش‌فرض در صورت حذف DeepSeek، بکاپ فقط هنگام تغییر واقعی، no-op کامل در اجرای تکراری و رد کردن لیست خالی مدل‌ها.
+- بدنهٔ ارسالی شامل `stream:true`، `store:false`، `reasoning_effort:"max"`، `max_completion_tokens:5120` و ۱۲ ابزار رسمی با `strict:false` است.
+- هدرها/UA/session معتبر و منطبق با CLI هستند؛ بدنه gzip نیست.
+- 429 روی lane اول → session تازه روی lane دوم → 200؛ و round-robin روی laneهای سالم.
+- session تازه در هر درخواست به‌صورت پیش‌فرض.
+- 429 واقعی با `Retry-After: 3600` → پاسخ 429 صادقانه با همان `Retry-After` و بدنهٔ اصلی upstream؛ دفتر `quota.json` نوشته می‌شود؛ درخواست بعدی بدون تماس upstream fail-fast می‌شود؛ پس از restart نیز cooldownها از `quota.json` بازیابی می‌شوند.
+- fallback فقط به مدل رایگان دیگر، با session تازه و حذف effort نامعتبر؛ مدل پولی 404 و در `/v1/models` فقط ۹ مدل رایگان.
+- adapterهای `/v1/responses` (non-stream و stream) و `/v1/messages` (non-stream، SSE با متن/ابزار، stop_reason و usage) و `/v1/messages/count_tokens` محلی.
+- ذخیره/اعمال `fingerprint.json` و reset امن رجیستری ابزارها.
 
 ```bash
 bun scripts/selftest.mjs
@@ -179,33 +212,37 @@ bun scripts/selftest.mjs
 در مرورگر `http://127.0.0.1:20129/` را باز کنید. صفحه هر ۵ ثانیه `/health` و `/usage` را poll می‌کند و نشان می‌دهد:
 
 - وضعیت گیت بالادست (Healthy / Rate limited / Egress flagged / Error / Waiting)
-- آمار پردازش: تعداد درخواست، کامل‌شده، ناموفق، retry، fallback، تعداد مدل فعال، آخرین موفقیت
-- تنظیمات: listen، upstream، runtime، catalog source، مدل پیش‌فرض و effort، pacing، fallback، auto-sync کانفیگ
+- آمار پردازش: تعداد درخواست، کامل‌شده، ناموفق، retry، **session rotations**، **lane rotations**، **circuit skips**، fallback، تعداد مدل فعال
+- تنظیمات: listen، upstream، runtime، catalog source، مدل پیش‌فرض و effort، pacing، fallback، auto-sync کانفیگ، **چرخش session**، تعداد laneها، cooldownهای فعال
+- **Egress lanes & quota cooldowns**: جدول laneهای تشخیص‌داده‌شده (بدون آدرس حساس/پروکسی)، بلاک‌های lane-wide، و جدول cooldownهای فعال `(model × lane)` با دستهٔ خطا، تعداد خطا، `Retry-After` و زمان پایان
 - **Token usage**:
   - کارت‌های مجموع: Total tokens، Prompt tokens (+ cached)، Completion tokens (+ reasoning)، Tracked responses (+ missing usage)
   - **نمودار میله‌ای مصرف هر مدل**: طول میلهٔ هر مدل نسبت به بیشترین مصرف‌کننده مقیاس می‌شود و داخل آن با تقسیم دقیق غیرهم‌پوشان به Input (non-cached)، Cached input، Output (non-reasoning) و Reasoning تقسیم می‌شود
   - جدول کامل تفکیک هر مدل: Responses، Prompt، Cached، Completion، Reasoning، Total، Share %، Missing usage، Last used
-  - تاریخچهٔ مدل‌های حذف‌شده هم با برچسب `historical` حفظ و نمایش داده می‌شود
+  - تاریخچهٔ مدل‌های حذف‌شده با برچسب `historical` حفظ و نمایش داده می‌شود
   - توضیح: cached زیرمجموعهٔ prompt است، reasoning زیرمجموعهٔ completion است و total = prompt + completion؛ پس جمع سگمنت‌های نمودار دقیقاً total است.
 - جدول کامل مدل‌های فعال با variantها، limit، modality، package و تاریخ انتشار
 - آخرین خطای upstream (status، type، message، log id)
 
-### ذخیره‌سازی usage
+### ذخیره‌سازی state
 
-- منبع اعداد، فیلد `usage` خود پاسخ/SSE upstream است (نه تخمین). برای همین گیت‌وی همیشه upstream را با `stream_options.include_usage:true` صدا می‌زند.
-- مصرف در `~/.local/state/free-oc/usage.json` (یا `$XDG_STATE_HOME/free-oc/usage.json`) با نوشتن اتمیک ذخیره می‌شود و با restart سرویس از بین نمی‌رود.
-- اگر پاسخ upstream فاقد `usage` باشد، درخواست در `missingUsage` شمرده می‌شود تا مشخص باشد عددی از دست رفته است.
-- آمار in-memory (`stats`: requests/completed/failed/retries/fallbacks) با restart صفر می‌شود، اما usage پایدار می‌ماند.
+همه در `~/.local/state/free-oc/` (یا `$XDG_STATE_HOME/free-oc/`):
+
+| فایل | محتوا | رفتار با restart |
+|---|---|---|
+| `usage.json` | حسابداری دقیق توکن از فیلد `usage` خود upstream | حفظ می‌شود |
+| `quota.json` | cooldownهای فعال `(model × lane)` و بلاک‌های lane-wide | حفظ می‌شود؛ circuit breaker بعد از restart هم سریع رد می‌کند |
+| `fingerprint.json` | snapshot پاک‌سازی‌شده از UA/هدرها/۱۲ ابزار CLI نصب‌شده | حفظ می‌شود؛ در استارت بارگذاری و اعمال می‌شود |
+
+- نوشتن هر سه فایل اتمیک (tmp + rename) با مجوز محدود است.
+- اگر پاسخ upstream فاقد `usage` باشد، درخواست در `missingUsage` شمرده می‌شود و عدد توکن از خود ساخته نمی‌شود.
+- آمار in-memory (`stats`: requests/completed/failed/retries/fallbacks/rotations/circuitSkips) با restart صفر می‌شود، اما usage/quota/fingerprint پایدار می‌مانند.
 - برای آرشیو و صفر کردن usage (سرویس ابتدا متوقف می‌شود تا آمار in-memory قدیمی دوباره `usage.json` را بازنویسی نکند، سپس فایل در همان پوشه با نام زمان‌دار آرشیو و سرویس دوباره راه‌اندازی می‌شود):
 
 ```bash
 bash ~/.local/share/free-oc/scripts/recover.sh --reset-usage
-```
-
-یا فقط `GET /usage` را ببینید:
-
-```bash
-curl -s http://127.0.0.1:20129/usage | jq '{since, updatedAt, totals, models}'
+# اختیاری: پاک کردن حافظهٔ محلی cooldownها (سهمیهٔ سرور را ریست نمی‌کند)
+bash ~/.local/share/free-oc/scripts/recover.sh --reset-quota
 ```
 
 ### `GET /health`
@@ -214,13 +251,42 @@ curl -s http://127.0.0.1:20129/usage | jq '{since, updatedAt, totals, models}'
 {
   "status": "ok",
   "provider": "free-oc-gateway",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "runtime": "bun/1.5.0",
   "upstream": "https://opencode.ai/inference/openai/v1",
   "models": ["deepseek-v4.1-flash-free", "big-pickle", "..."],
   "modelsSource": "catalog",
-  "stats": { "requests": 0, "completed": 0, "failed": 0, "retries": 0, "fallbacks": 0 },
+  "stats": {
+    "requests": 0,
+    "completed": 0,
+    "failed": 0,
+    "retries": 0,
+    "fallbacks": 0,
+    "sessionRotations": 0,
+    "laneRotations": 0,
+    "circuitSkips": 0
+  },
   "gate": { "status": "open", "lastSuccessAt": "...", "lastError": null },
+  "egress": {
+    "lanes": [
+      { "id": "ipv4", "kind": "direct-v4", "label": "ipv4 (source IPv4)", "family": 4, "boundLocalAddress": true, "proxy": false }
+    ],
+    "lastLaneId": "ipv4",
+    "quota": { "activeCount": 0, "laneBlockCount": 0, "nextAvailableAt": null, "cooldowns": [], "laneBlocks": [] }
+  },
+  "fingerprint": {
+    "enabled": true,
+    "snapshotPath": "~/.local/state/free-oc/fingerprint.json",
+    "exists": true,
+    "source": "cli-capture",
+    "capturedAt": "...",
+    "cliVersion": "2.6.7",
+    "userAgent": "opencode/latest/2.6.7/desktop",
+    "client": "desktop",
+    "toolCount": 12,
+    "toolNames": ["edit", "glob", "..."],
+    "responsesToolCount": 12
+  },
   "usage": { "since": "...", "updatedAt": "...", "totals": { "requests": 0, "totalTokens": 0 } },
   "config": {
     "maxConcurrency": 2,
@@ -228,7 +294,9 @@ curl -s http://127.0.0.1:20129/usage | jq '{since, updatedAt, totals, models}'
     "maxAttempts": 3,
     "fallbackEnabled": true,
     "fallbackModels": ["big-pickle", "..."],
-    "autoSyncConfig": true
+    "autoSyncConfig": true,
+    "inlineRetryMs": 8000,
+    "rotateSessionPerRequest": true
   }
 }
 ```
@@ -239,15 +307,43 @@ curl -s http://127.0.0.1:20129/usage | jq '{since, updatedAt, totals, models}'
 |---|---|---|
 | `unknown` | هنوز درخواستی به upstream نرفته | یک پیام تستی بفرستید یا `verify.mjs` را اجرا کنید |
 | `open` | آخرین درخواست موفق بوده | عادی |
-| `throttled` | آخرین خطا 429/403/426 بوده؛ در حال backoff/session/fallback | صبر کنید؛ `/health` را ببینید؛ در صورت ادامه pacing را ملایم‌تر کنید |
-| `blocked` | پیام upstream شامل abuse/ip-throttle بوده (سطح IP) | چند دقیقه صبر کنید؛ تغییر session/مدل حلش نمی‌کند |
+| `throttled` | آخرین خطا 429/403/426 بوده؛ در حال چرخش/fallback/cooldown | `/quota` و `Retry-After` را ببینید؛ صبر کنید یا lane/پروکسی اضافه کنید |
+| `blocked` | پیام upstream شامل abuse/ip-throttle بوده (سطح IP) | چند دقیقه تا ساعت صبر کنید؛ تغییر session/مدل معمولاً حلش نمی‌کند |
 | `error` | خطای شبکه/5xx/سایر | `lastError` و لاگ سرویس را ببینید |
+
+### `GET /quota` (و `/v1/quota`)
+
+خلاصهٔ دفتر cooldown: laneها (بدون آدرس محلی/پروکسی)، cooldownهای فعال هر `(model, lane)` با دسته/status/type/زمان پایان/ثانیهٔ باقی‌مانده، و بلاک‌های lane-wide. مثال:
+
+```bash
+curl -s http://127.0.0.1:20129/quota | jq .
+```
+
+### `POST /v1/chat/completions`
+
+- سازگار با OpenAI Chat Completions؛ `stream:true/false`، `tools`، `tool_choice`، `reasoning_effort`، `temperature`، `top_p`، `stop`، `response_format` و `stream_options.include_usage`.
+- upstream همیشه SSE است؛ برای کلاینت non-stream پاسخ کامل JSON مونتاژ می‌شود.
+- در صورت fallback، هدر `X-FreeOC-Model` مدل واقعی پاسخ‌دهنده و هدر `X-FreeOC-Lane` lane استفاده‌شده را نشان می‌دهد.
+- در خطا: بدنهٔ اصلی upstream (در صورت وجود) با هدرهای `X-FreeOC-Category`، `X-FreeOC-Gate`، `Retry-After` واقعی و در حالت fail-fast `X-FreeOC-Circuit: open` برمی‌گردد.
+
+### `POST /v1/responses`
+
+- adapter سازگار OpenAI Responses: ورودی رشته‌ای یا آرایه‌ای `input`، `instructions`، `tools` (شکل flat Responses)، `reasoning`، `max_output_tokens`، `stream`.
+- به endpoint upstream `/responses` با `stream:true`، `store:false`، `prompt_cache_key` هم‌ارز session id، ابزارهای flat رسمی و بلوک developer `<env>` فرستاده می‌شود؛ non-stream با `ResponsesAggregator` از رویدادهای SSE مونتاژ می‌شود.
+- `stream:true` رویدادهای Responses (مثل `response.created`, `response.output_text.delta`, `response.completed`) را عبور می‌دهد و نام ابزارهای alias‌شده را برمی‌گرداند.
+
+### `POST /v1/messages` و `POST /v1/messages/count_tokens`
+
+- سازگاری Anthropic Messages روی همان مدل‌های رایگان: `system`، `messages`، `tools`، `tool_choice`، `max_tokens`، `temperature`، `stream`.
+- `stream:false` پاسخ کامل Anthropic (`message` با `content`، `stop_reason`، `usage`) می‌دهد؛ `stream:true` مترجم SSE با رویدادهای `message_start`، `content_block_start/delta/stop`، `message_delta`، `message_stop` و پشتیبانی از `tool_use`.
+- `count_tokens` کاملاً محلی و تقریبی (`chars/4`) با هدر `X-FreeOC-Token-Estimate: chars/4` است و هیچ درخواستی به upstream نمی‌فرستد.
+- این مسیرها adapter محلی روی `/chat/completions` upstream هستند، نه endpoint بومی Anthropic در سرور OpenCode.
 
 ### سایر endpointها
 
 - `GET /usage` و `GET /v1/usage`: اسنپ‌شات کامل usage (totals، models، filePath، activeModels).
-- `GET /v1/models`: لیست مدل‌های فعال با متادیتای کامل + `package` + `variants`.
-- `POST /v1/chat/completions`: پشتیبانی `stream:true/false` و `tools`؛ در صورت fallback هدر `X-FreeOC-Model` مدل واقعی پاسخ‌دهنده را نشان می‌دهد.
+- `GET /v1/models`: ۹ مدل فعال با متادیتای کامل + `package` + `variants`.
+- `OPTIONS *`: پاسخ 204 برای preflight محلی.
 
 ---
 
@@ -257,7 +353,8 @@ curl -s http://127.0.0.1:20129/usage | jq '{since, updatedAt, totals, models}'
 
 ```bash
 systemctl --user status free-oc-gateway --no-pager
-curl -s http://127.0.0.1:20129/health | jq '{status, runtime, modelsSource, stats, gate, config}'
+curl -s http://127.0.0.1:20129/health | jq '{status, version, runtime, modelsSource, stats, gate, egress, fingerprint, config}'
+curl -s http://127.0.0.1:20129/quota | jq .
 curl -s http://127.0.0.1:20129/usage | jq '{totals, models}'
 curl -s http://127.0.0.1:20129/v1/models | jq '.data[] | {id, name, package, variants: [.variants[].id]}'
 ss -ltnp | grep 20129   # باید فقط 127.0.0.1 باشد
@@ -291,13 +388,39 @@ curl -N -s -m 60 http://127.0.0.1:20129/v1/chat/completions \
   }'
 ```
 
+### تست Responses و Anthropic
+
+```bash
+curl -s -m 60 http://127.0.0.1:20129/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash-free","input":"Reply with exactly: RESP_OK","stream":false,"max_output_tokens":64,"reasoning":{"effort":"max"}}' \
+  | jq '{object, status, text: [.output[].content[]?.text] | join("")}'
+
+curl -s -m 60 http://127.0.0.1:20129/v1/messages \
+  -H 'Content-Type: application/json' -H 'x-api-key: public' -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"deepseek-v4.1-flash-free","max_tokens":64,"system":"Be terse.","messages":[{"role":"user","content":"Reply with exactly: ANTHROPIC_OK"}]}' \
+  | jq '{type, role, text: [.content[] | select(.type=="text") | .text] | join(""), stop_reason, usage}'
+
+curl -s http://127.0.0.1:20129/v1/messages/count_tokens \
+  -H 'Content-Type: application/json' -H 'x-api-key: public' \
+  -d '{"model":"deepseek-v4.1-flash-free","messages":[{"role":"user","content":"Count tokens locally."}]}'
+```
+
+### گرفتن دستی fingerprint از CLI
+
+```bash
+~/.bun/bin/bun ~/.local/share/free-oc/scripts/capture-fingerprint.mjs --json | jq '{ok, cliVersion, userAgent, client, tools}'
+```
+
+گیت‌وی این کار را خودکار ۱.۵ ثانیه بعد از استارت و سپس هر ۶ ساعت انجام می‌دهد (`FREE_OC_CAPTURE_FINGERPRINT=0` برای غیرفعال‌کردن). اگر CLI پیدا نشود، snapshot قبلی یا رجیستری پیش‌فرض ۲.۶.۷ استفاده می‌شود و خطای مخربی رخ نمی‌دهد.
+
 ### تست‌های کامل
 
 ```bash
 # تست آفلاین (بدون اینترنت، بدون مصرف سهمیه)
 ~/.bun/bin/bun ~/.local/share/free-oc/scripts/selftest.mjs
 
-# تست زندهٔ کامل نصب
+# تست زندهٔ کامل نصب (شامل chat stream/non-stream، Responses، Anthropic، quota، usage، کانفیگ)
 ~/.bun/bin/bun ~/.local/share/free-oc/scripts/verify.mjs
 ```
 
@@ -307,7 +430,7 @@ curl -N -s -m 60 http://127.0.0.1:20129/v1/chat/completions \
 # فقط تشخیص و بررسی (هیچ‌چیز را تغییر نمی‌دهد)
 bash ~/.local/share/free-oc/scripts/doctor.sh
 
-# تشخیص + رفع خودکار مشکلات محلی رایج (سرویس خواب/خراب، کانفیگ قدیمی/ناقص، پوشهٔ state، usage خراب)
+# تشخیص + رفع خودکار مشکلات محلی رایج (سرویس خواب/خراب، کانفیگ قدیمی/ناقص، فایل‌های state خراب)
 bash ~/.local/share/free-oc/scripts/doctor.sh --fix
 
 # اجبار به restart سرویس همراه با رفع مشکلات
@@ -322,11 +445,14 @@ bash ~/.local/share/free-oc/scripts/recover.sh
 # بازیابی کامل + آرشیو/صفر کردن تاریخچهٔ مصرف توکن
 bash ~/.local/share/free-oc/scripts/recover.sh --reset-usage
 
+# بازیابی کامل + پاک کردن حافظهٔ محلی cooldownها (upstream ریست نمی‌شود)
+bash ~/.local/share/free-oc/scripts/recover.sh --reset-quota
+
 # بازیابی سریع بدون تست زنده (اگر عمداً نمی‌خواهی درخواست واقعی بفرستی)
 bash ~/.local/share/free-oc/scripts/recover.sh --no-verify
 ```
 
-`doctor` بدون `--fix` فقط تشخیص می‌دهد و چیزی را تغییر نمی‌دهد. این موارد بررسی می‌شوند: سرویس systemd (یا PID fallback)، `/health`، `/v1/models`، صفحهٔ `/` و نمودار مصرف، `/usage`، وضعیت gate، فعال بودن auto-sync کانفیگ، کانفیگ OpenCode (تعداد/تطابق مدل‌ها، پیش‌فرض، غیرفعال بودن provider تکراری، نبود provider محلی قدیمی/تکراری)، متادیتای DeepSeek، معتبر و قابل‌نوشتن بودن پوشه/فایل state. `doctor --fix` در صورت نیاز سرویس را restart/بازسازی می‌کند، پوشهٔ state را می‌سازد، `usage.json` خراب را با پسوند `.corrupt.<timestamp>.bak` آرشیو می‌کند و کانفیگ را همگام می‌کند (کانفیگ JSON خراب را بازنویسی نمی‌کند؛ ابتدا از بکاپ برگردانید).
+`doctor` بدون `--fix` فقط تشخیص می‌دهد و چیزی را تغییر نمی‌دهد. این موارد بررسی می‌شوند: سرویس systemd (یا PID fallback)، `/health`، `/v1/models`، صفحهٔ `/` و نمودار مصرف، `/usage`، `/quota`، وضعیت gate، laneهای egress و نبود افشای آدرس/پروکسی، فعال بودن autorotation/sync، fingerprint، کانفیگ OpenCode، متادیتای DeepSeek، و معتبر بودن `usage.json`/`quota.json`/`fingerprint.json`. `doctor --fix` در صورت نیاز سرویس را restart/بازسازی می‌کند، پوشهٔ state را می‌سازد، فایل‌های JSON خراب را با پسوند `.corrupt.<timestamp>.bak` آرشیو می‌کند و کانفیگ را همگام می‌کند (کانفیگ JSON خراب OpenCode را بازنویسی نمی‌کند؛ ابتدا از بکاپ برگردانید).
 
 ### لاگ سرویس
 
@@ -352,7 +478,7 @@ Environment=FREE_OC_DEBUG=1
 systemctl --user daemon-reload && systemctl --user restart free-oc-gateway
 ```
 
-`FREE_OC_DEBUG_FULL=1` کل بدنهٔ درخواست کلاینت را هم لاگ می‌کند؛ فقط موقت استفاده کنید.
+`FREE_OC_DEBUG_FULL=1` کل بدنهٔ درخواست کلاینت را هم لاگ می‌کند؛ فقط موقت استفاده کنید. آدرس پروکسی هرگز لاگ نمی‌شود.
 
 ### بررسی کانفیگ OpenCode
 
@@ -373,7 +499,7 @@ curl -s -u "opencode:$PW" 'http://127.0.0.1:4103/api/model?directory=/home/narim
   | jq '.data[] | {providerID, id, name, package, variants: [.variants[].id]}'
 ```
 
-اگر در OpenCode Desktop مدل‌ها را نمی‌بینید، اول **OpenCode را کامل ببند و دوباره باز کنید**؛ نسخهٔ در حال اجرا لیست قبلی را نگه می‌دارد.
+اگر در OpenCode Desktop مدل‌ها را نمی‌بینید، اول **OpenCode را کامل ببندید و دوباره باز کنید**؛ نسخهٔ در حال اجرا لیست قبلی را نگه می‌دارد.
 
 ---
 
@@ -392,9 +518,15 @@ curl -s -u "opencode:$PW" 'http://127.0.0.1:4103/api/model?directory=/home/narim
 | `FREE_OC_MAX_CONCURRENCY` | `2` | حداکثر درخواست هم‌زمان به upstream (۱ تا ۱۶) |
 | `FREE_OC_MIN_INTERVAL_MS` | `200` | حداقل فاصلهٔ شروع درخواست‌ها به ms (۰ تا ۵۰۰۰) |
 | `FREE_OC_MAX_ATTEMPTS` | `3` | تعداد تلاش برای مدل اصلی قبل از fallback (۱ تا ۶) |
-| `FREE_OC_DISABLE_FALLBACK` | `0` | `1` = غیرفعال کردن fallback |
-| `FREE_OC_FALLBACK_MODELS` | لیست ۸ مدل | لیست comma-separated مدل‌های جایگزین به ترتیب اولویت |
-| `FREE_OC_USAGE_STATE_DIR` | `$XDG_STATE_HOME/free-oc` یا `~/.local/state/free-oc` | پوشهٔ ذخیرهٔ `usage.json` |
+| `FREE_OC_INLINE_RETRY_MS` | `8000` | سقف زمانی probe هم‌زمان با خنک‌بودن همهٔ laneها (۰ تا ۳۰۰۰۰) |
+| `FREE_OC_SESSION_PER_REQUEST` | `1` | `1` = session تازه در هر درخواست و retry؛ `0` = حفظ session در طول گفتگو (retry همچنان تازه است) |
+| `FREE_OC_DISABLE_FALLBACK` | `0` | `1` = غیرفعال کردن fallback رایگان |
+| `FREE_OC_FALLBACK_MODELS` | لیست ۸ مدل | لیست comma-separated مدل‌های جایگزین رایگان به ترتیب اولویت |
+| `FREE_OC_EGRESS_LANES` | خودکار | فیلتر نوع laneها: `ipv4`، `ipv6`، `proxy`، `direct`، `all` یا خالی/`auto` |
+| `FREE_OC_PROXIES` | خالی | لیست comma/space-separated پروکسی‌های `http(s)://` یا `socks5(h)://` اختیاری؛ آدرس در پاسخ‌ها/لاگ چاپ نمی‌شود |
+| `FREE_OC_CAPTURE_FINGERPRINT` | `1` | `0` = غیرفعال کردن گرفتن خودکار fingerprint از CLI |
+| `OPENCODE_BIN` | خودکار | مسیر صریح باینری CLI برای fingerprint capture |
+| `FREE_OC_USAGE_STATE_DIR` | `$XDG_STATE_HOME/free-oc` یا `~/.local/state/free-oc` | پوشهٔ ذخیرهٔ `usage.json`، `quota.json` و `fingerprint.json` |
 | `FREE_OC_DEBUG` | `0` | لاگ خلاصهٔ درخواست‌ها |
 | `FREE_OC_DEBUG_FULL` | `0` | لاگ کامل بدنهٔ درخواست کلاینت (با احتیاط) |
 
@@ -418,26 +550,28 @@ systemctl --user restart free-oc-gateway
 
 ## ۸. عیب‌یابی گام‌به‌گام
 
-### الف) `429 FreeUsageLimitError` یا `gate.status = throttled`
+### الف) `429 FreeUsageLimitError`، `X-FreeOC-Circuit: open` یا `gate.status = throttled`
 
 **کار دقیق بعد از خوردن محدودیت:**
 
-1. **اول IP را عوض نکنید.** ابتدا ببینید مشکل محلی است یا سمت سرور:
+1. وضعیت را ببینید؛ اگر خطای واقعی 429/403 است، `Retry-After` را جدی بگیرید:
    ```bash
-   curl -s http://127.0.0.1:20129/health | jq '{gate, stats, config}'
+   curl -s http://127.0.0.1:20129/health | jq '{gate, stats, egress, config}'
+   curl -s http://127.0.0.1:20129/quota | jq '{lanes: [.lanes[].id], summary}'
    ```
-2. اگر `retries` و `completed` با هم بالا می‌روند، گیت‌وی خودش دارد recover می‌کند؛ کاری لازم نیست.
-3. اگر `fallbacks` بالا رفت یا پاسخ‌ها هدر `X-FreeOC-Model` مدل دیگری دارند، DeepSeek موقتاً محدود شده و سیستم روی مدل دیگر کار می‌کند.
-4. اگر می‌خواهید همه‌چیز محلی از نو ریست شود (sessionهای در حافظه، آمار in-memory، کانفیگ و سرویس):
+2. اگر `retries`، `sessionRotations` یا `laneRotations` با موفقیت بالا می‌روند، گیت‌وی خودش دارد recover می‌کند؛ کاری لازم نیست.
+3. اگر پاسخ‌ها هدر `X-FreeOC-Model` مدل دیگری دارند، DeepSeek موقتاً محدود شده و سیستم روی مدل رایگان دیگر کار می‌کند.
+4. اگر `X-FreeOC-Circuit: open` دیدید و `quota.summary.activeCount > 0` است، همهٔ laneهای آن مدل تا زمان گزارش‌شده (`nextAvailableAt` / `Retry-After`) در حال خنک شدن‌اند و circuit breaker عمداً upstream را صدا نمی‌زند. صبر کنید یا پیکربندی lane/پروکسی و pacing را بهتر کنید.
+5. اگر می‌خواهید cooldownهای محلی را از نو شروع کنید (فقط حافظهٔ محلی؛ سهمیه/بلاک سرور سر جایش است):
+   ```bash
+   bash ~/.local/share/free-oc/scripts/recover.sh --reset-quota
+   ```
+   یا برای بازیابی کامل محلی:
    ```bash
    bash ~/.local/share/free-oc/scripts/recover.sh
    ```
-   این کار **سهمیهٔ سمت سرور OpenCode را ریست نمی‌کند**؛ فقط وضعیت محلی را تمیز، سرویس را restart و نصب را verify می‌کند. اگر خطای verify همچنان 429 بود، یعنی محدودیت واقعاً سمت سرور است.
-5. اگر فقط می‌خواهید sessionها/آمار محلی سریع ریست شوند:
-   ```bash
-   systemctl --user restart free-oc-gateway
-   ```
-6. اگر همهٔ مدل‌ها 429 می‌دهند، pacing را ملایم‌تر کنید:
+6. اگر همهٔ laneها خطای `IP_ABUSE`/`blocked` می‌دهند، محدودیت سطح IP است. تغییر session/مدل/restart اثری ندارد؛ باید صبر کنید یا آدرس/پروکسی خروجی دیگری (مثلاً `FREE_OC_PROXIES`) در اختیار داشته باشید. IP/پروکسی پولی یا سرویس ابری در این پروژه پیش‌فرض نیست.
+7. اگر همهٔ مدل‌ها 429 می‌دهند، pacing را ملایم‌تر کنید:
    ```bash
    systemctl --user edit free-oc-gateway.service
    ```
@@ -450,9 +584,8 @@ systemctl --user restart free-oc-gateway
    systemctl --user daemon-reload
    systemctl --user restart free-oc-gateway
    ```
-7. اگر `gate.status = blocked` و در پیام `abusive traffic` یا `detect abuse` بود، محدودیت سطح IP است. تغییر session/مدل/restart اثری ندارد؛ باید چند دقیقه تا چند ساعت صبر کنید. تغییر IP/خروجی فقط در همین حالت و در صورت ادامهٔ طولانی منطقی است و در این پروژه پیش‌فرض/خودکار نیست.
 
-**نیازی به حذف کانفیگ OpenCode یا مدل‌ها نیست.** برای بازیابی محلی از `recover.sh` و برای بررسی از `doctor.sh` استفاده کنید.
+**نیازی به حذف کانفیگ OpenCode یا مدل‌ها نیست.**
 
 ### ب) در انتخابگر OpenCode مدل‌ها دیده نمی‌شوند یا خالی است
 
@@ -472,27 +605,34 @@ bash ~/.local/share/free-oc/scripts/doctor.sh --fix
 
 سپس OpenCode را **کامل ری‌استارت** کنید.
 
-### ج) دوبار دیده شدن مدل‌های رایگان یا دیده شدن provider قدیمی
+### ج) بررسی جدا بودن provider مدل‌های رایگان از provider رسمی
 
-- در کانفیگ باید `disabled_providers` شامل `"opencode"` باشد.
-- نباید provider دیگری با `baseURL` لوکال در `provider` یا `providers` باقی مانده باشد؛ `configure-opencode.mjs` این پاک‌سازی را انجام می‌دهد.
+- `providers["free-oc"]` فقط مدل‌های رایگان فعال را نگه می‌دارد و هیچ provider رسمی/دیگری را تغییر نمی‌دهد.
+- `disabled_providers` نباید شامل `"opencode"` باشد؛ provider رسمی فعال می‌ماند.
+- ورودی تکراری قدیمی `provider["free-oc"]` حذف می‌شود، ولی سایر providerهای کاربر دست‌نخورده می‌مانند.
+- `mcp` (از جمله `mcp.servers`) عیناً حفظ می‌شود.
 - برای اطمینان:
 
 ```bash
-jq '{disabled_providers, providers: (.providers | keys), legacy: (.provider // null)}' \
+jq '{model, disabled_providers, providers: (.providers | keys), mcp: (.mcp | keys)}' \
   ~/.config/opencode/opencode.json
 ```
 
 ### د) کانفیگ OpenCode خراب شده یا می‌خواهید برگردانید
 
-بکاپ‌ها در `~/backups/free-oc/` هستند:
+بکاپ‌ها در `~/backups/free-oc/` هستند. **کل کانفیگ قدیمی را کپی نکنید** (ممکن است مدل‌ها/providerهای قدیمی مشکل‌دار داشته باشد)؛ فقط MCPها را بازیابی کنید:
 
 ```bash
 ls -lt ~/backups/free-oc/ | head
-cp ~/backups/free-oc/opencode.json.<timestamp>.bak ~/.config/opencode/opencode.json
+jq '{mcp: .mcp}' ~/backups/free-oc/<backup>.bak > ~/.config/opencode/opencode.json
+~/.bun/bin/bun ~/.local/share/free-oc/scripts/configure-opencode.mjs
+
+# یا با استفاده از گزینهٔ صریح فقط-MCP برای کانفیگ ناموجود:
+~/.bun/bin/bun ~/.local/share/free-oc/scripts/configure-opencode.mjs \
+  --restore-mcp-from ~/backups/free-oc/<backup>.bak
 ```
 
-`install.sh` هم قبل از هر تغییر یک بکاپ در `~/backups/free-oc/install-<timestamp>/opencode.json` می‌سازد.
+`configure-opencode.mjs` فقط `providers["free-oc"]` را می‌سازد و اگر کانفیگ نبود، حداکثر `mcp` را از بکاپ می‌گیرد؛ هیچ مدل/provider/agent/تنظیمات قدیمی را برنمی‌گرداند. `install.sh` هم قبل از هر تغییر یک بکاپ در `~/backups/free-oc/install-<timestamp>/opencode.json` می‌سازد.
 
 ### هـ) سرویس بالا نمی‌آید یا پورت اشغال است
 
@@ -515,13 +655,19 @@ bash ~/.local/share/free-oc/scripts/doctor.sh --fix
 
 ### ز) نیاز به تست بدون آسیب به سرویس زنده
 
-`selftest.mjs` یک upstream جعلی و گیت‌وی موقت روی پورت تصادفی می‌سازد و به سرویس `20129`، OpenCode یا usage واقعی دست نمی‌زند (usage تست در پوشهٔ موقت است و پاک می‌شود). `verify.mjs` به سرویس زنده درخواست واقعی می‌فرستد و usage واقعی را افزایش می‌دهد.
+`selftest.mjs` یک upstream جعلی و گیت‌وی موقت روی پورت تصادفی می‌سازد و به سرویس `20129`، OpenCode یا state واقعی دست نمی‌زند (usage/quota/fingerprint تست در پوشهٔ موقت است و پاک می‌شود). `verify.mjs` به سرویس زنده درخواست واقعی می‌فرستد و usage واقعی را افزایش می‌دهد و ممکن است سهمیهٔ واقعی مصرف شود.
 
 ### ح) چرا مصرف توکن صفر/ناقص است؟
 
 - `/usage` را ببینید: اگر `missingUsage > 0` است یعنی upstream برای آن پاسخ‌ها فیلد `usage` نفرستاده است. گیت‌وی عمداً تخمین نمی‌زند و فقط اعداد دقیق upstream را ثبت می‌کند.
 - اگر مدل fallback پاسخ داده باشد، مصرف زیر نام همان مدل جایگزین ثبت می‌شود (نه مدل درخواستی).
 - اگر تاریخچه را ریست کرده‌اید یا `--reset-usage` اجرا شده، `since` جدید است.
+
+### ط) lane/پروکسی درست کار نمی‌کند
+
+- `curl -s http://127.0.0.1:20129/health | jq '.egress'` و `/quota` را ببینید؛ laneهای `proxy` فقط با تنظیم `FREE_OC_PROXIES` ظاهر می‌شوند و آدرسشان مخفی است.
+- اگر `FREE_OC_EGRESS_LANES` را محدود کرده‌اید، مطمئن شوید نوع موردنظر (`ipv4`/`ipv6`/`proxy`/`direct`) در لیست است.
+- اگر پروکسی کار نمی‌کند، `FREE_OC_PROXIES` را موقتاً بردارید و سرویس را restart کنید تا laneهای مستقیم برگردند.
 
 ---
 
@@ -533,7 +679,7 @@ bash ~/.local/share/free-oc/scripts/doctor.sh --fix
 bash install.sh
 ```
 
-نصب دوباره فایل‌ها را جایگزین می‌کند، سرویس را restart، کانفیگ را با بکاپ همگام و verify را اجرا می‌کند.
+نصب دوباره فایل‌ها را جایگزین می‌کند، سرویس را restart، کانفیگ را با بکاپ همگام و verify را اجرا می‌کند. فایل‌های state (`usage.json`، `quota.json`، `fingerprint.json`) در `~/.local/state/free-oc/` دست‌نخورده می‌مانند.
 
 ### دستورهای systemd
 
@@ -560,12 +706,15 @@ rm -rf ~/.local/share/free-oc ~/.local/state/free-oc
 
 ## ۱۰. محدودیت‌های واقعی و انتظارات درست
 
-- **سهمیهٔ سمت سرور قابل حذف نیست.** این سیستم شکل درخواست را درست می‌کند و رفتار شبکه‌ای را مهربان نگه می‌دارد؛ اگر OpenCode برای IP یا مدل ظرفیت تمام کرده باشد، ممکن است باز هم 429 ببینید. `recover.sh` وضعیت محلی را ریست می‌کند، نه سهمیهٔ سرور را.
-- **fallback یعنی تغییر مدل.** وقتی DeepSeek محدود است، پاسخ ممکن است از مدل دیگری بیاید و `X-FreeOC-Model` این را نشان می‌دهد. برای غیرفعال کردن: `FREE_OC_DISABLE_FALLBACK=1`.
+- **سهمیهٔ سمت سرور قابل حذف نیست.** این سیستم شکل درخواست را درست می‌کند، session را تازه نگه می‌دارد، بین laneهای محلی می‌چرخد و رفتار شبکه‌ای را مهربان نگه می‌دارد؛ اما اگر OpenCode برای IP/پیشوند شبکه یا مدل ظرفیت تمام کرده باشد، ممکن است باز هم 429 ببینید. `recover.sh --reset-quota` فقط حافظهٔ محلی cooldown را پاک می‌کند، نه سهمیهٔ سرور را.
+- **تعداد laneهای واقعی محدود است.** روی این دستگاه یک IPv4 و دو IPv6 روی یک اینترفیس وجود دارد و هر دو IPv6 در یک `/64` هستند؛ بنابراین تضمینی نیست upstream آن‌ها را متفاوت ببیند. افزودن آدرس/IP یا پروکسی نیازمند اختیارات/شبکهٔ بیشتر است؛ پروکسی‌های اختیاری از طریق `FREE_OC_PROXIES` پشتیبانی می‌شوند و آدرسشان محرمانه می‌ماند.
+- **fallback یعنی تغییر مدل رایگان.** وقتی DeepSeek محدود است، پاسخ ممکن است از مدل رایگان دیگری بیاید و `X-FreeOC-Model` این را نشان می‌دهد. fallback فقط برای درخواست DeepSeek پیش‌فرض فعال است؛ برای غیرفعال کردن: `FREE_OC_DISABLE_FALLBACK=1`. هیچ مدل پولی یا محلی استفاده نمی‌شود و مدل پولی/ناشناخته 404 می‌گیرد.
 - **fallback روی stream بعد از شروع پاسخ ممکن نیست.** تلاش مجدد/fallback قبل از ارسال هدرهای پاسخ انجام می‌شود؛ اگر اتصال stream وسط کار قطع شود، کلاینت باید دوباره درخواست بدهد.
-- **بدون VPS، Cloudflare Workers، Vercel، تونل یا کلید.** همه‌چیز روی `127.0.0.1` اجرا می‌شود و `apiKey` فقط رشتهٔ `public` است. poolهای کلادفلر/ورسل برای این کار لازم نیستند، IP خروجی را عوض می‌کنند ولی اثر انگشت/رفتار Bun را تضمین نمی‌کنند و پیچیدگی و ریسک کلید اضافه می‌آورند.
-- **داده‌های مدل‌ها دو منبع دارند:** کاتالوگ زندهٔ `models.opencode.ai/api.json` که با لیست upstream هم‌مقاطع می‌شود، و `gateway/fallback-catalog.json` فقط برای بوت آفلاین/نصب اولیه. مدل حذف‌شده از کاتالوگ زنده در `/v1/models` و کانفیگ خودکار حذف می‌شود.
-- **provider داخلی `opencode` عمداً غیرفعال است** تا مدل‌های رایگان دوبار نمایش داده نشوند. مدل‌های غیررایگان آن provider در این حالت در انتخابگر دیده نمی‌شوند؛ اگر روزی لازم شدند باید `disabled_providers` را دستی تغییر دهید (که باعث دوبار دیده شدن مدل‌های رایگان می‌شود).
+- **`Retry-After` واقعی محترم است.** مقدارهای بزرگ (روزانه) تا سقف ۷ روز بدون truncate به کلاینت برگردانده می‌شوند و cooldown محلی همان بازه را نگه می‌دارد؛ اگر همهٔ مسیرها در cooldown باشند، پاسخی فوری با همان `Retry-After` می‌گیرید تا upstream را بی‌دلیل نکوبید.
+- **fingerprint capture به CLI نصب‌شده وابسته است.** اگر `opencode` پیدا نشود یا اجرا نشود، snapshot قبلی یا پیش‌فرض ۱۲ ابزاری ۲.۶.۷ استفاده می‌شود؛ خطای capture فقط warn می‌شود.
+- **Anthropic Messages adapter محلی است.** endpointهای `/v1/messages` و `/v1/messages/count_tokens` روی مدل‌های رایگان و `/chat/completions` upstream شبیه‌سازی شده‌اند؛ `count_tokens` تخمین `chars/4` است و عدد دقیق توکنایزر Anthropic نیست.
+- **مدل‌ها دو منبع دارند:** کاتالوگ زندهٔ `models.opencode.ai/api.json` که با لیست upstream هم‌مقاطع می‌شود، و `gateway/fallback-catalog.json` فقط برای بوت آفلاین/نصب اولیه. مدل حذف‌شده از کاتالوگ زنده در `/v1/models` و کانفیگ خودکار حذف می‌شود.
+- **provider رسمی `opencode` فعال و دست‌نخورده است.** مدل‌های رایگان مسیریاب در provider جداگانهٔ `free-oc` قرار دارند؛ ممکن است مدل‌های رایگان در هر دو provider دیده شوند اما دو مجموعه جدا هستند و خطای یکی روی دیگری اثر ندارد.
 - **همگام‌سازی خودکار کانفیگ حداکثر تا اجرای بعدی کشف (۱ ساعت) یا restart گیت‌وی انجام می‌شود.** برای اعمال فوری می‌توانید `configure-opencode.mjs` را دستی اجرا کنید یا `recover.sh` بزنید.
 
 ---
@@ -579,11 +728,12 @@ bash install.sh
 # وضعیت سرویس
 systemctl --user status free-oc-gateway
 
-# صفحهٔ وضعیت انگلیسی + نمودار مصرف
+# صفحهٔ وضعیت انگلیسی + نمودار مصرف + lane/quota
 # http://127.0.0.1:20129/
 
-# سلامت و مصرف JSON
+# سلامت، quota و مصرف JSON
 curl -s http://127.0.0.1:20129/health | jq .
+curl -s http://127.0.0.1:20129/quota | jq .
 curl -s http://127.0.0.1:20129/usage | jq .
 
 # دکتر (تشخیص) و دکتر با رفع خودکار
@@ -594,12 +744,17 @@ bash ~/.local/share/free-oc/scripts/doctor.sh --fix
 bash ~/.local/share/free-oc/scripts/recover.sh
 # + آرشیو/صفر کردن تاریخچهٔ مصرف توکن
 bash ~/.local/share/free-oc/scripts/recover.sh --reset-usage
+# + پاک کردن حافظهٔ محلی cooldownها (سهمیهٔ upstream سر جایش می‌ماند)
+bash ~/.local/share/free-oc/scripts/recover.sh --reset-quota
 
 # تست آفلاین (بدون مصرف سهمیه)
 ~/.bun/bin/bun ~/.local/share/free-oc/scripts/selftest.mjs
 
 # تست زندهٔ کامل
 ~/.bun/bin/bun ~/.local/share/free-oc/scripts/verify.mjs
+
+# گرفتن fingerprint تازه از CLI
+~/.bun/bin/bun ~/.local/share/free-oc/scripts/capture-fingerprint.mjs --json
 
 # لاگ زنده
 journalctl --user -u free-oc-gateway -f
